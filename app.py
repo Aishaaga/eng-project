@@ -14,7 +14,10 @@ Features
   - Write your own sentence; a checker confirms the word is used, then saves it
   - Gamification: XP, levels, daily goal, day streak, 14 badges
   - My sentences: search, favorites, edit, delete, export to CSV
-  - Quiz: fill in the blank (earns XP)
+  - Quiz: fill in the blank, with easy / medium / hard filters (earns XP)
+  - Spaced repetition: quiz answers schedule words into a review deck
+  - Weekly challenges that pay XP automatically
+  - Level-up celebration animation, color themes, word difficulty badges
   - Word index with your progress
 
 Data is stored in a local SQLite file (sentences.db) next to this script.
@@ -175,7 +178,7 @@ STATIC_FILES = {"bootstrap.min.css": "text/css", "bootstrap.bundle.min.js": "app
 # ------------------------------------------------------------ gamification
 DAILY_GOAL = 3                 # sentences per day
 LONG_SENTENCE_WORDS = 12       # bonus XP for sentences this long
-XP = {"sentence": 10, "long": 5, "new_word": 5, "goal": 20, "quiz": 5}
+XP = {"sentence": 10, "long": 5, "new_word": 5, "goal": 20, "quiz": 5, "challenge": 50}
 LEVEL_TITLES = ["Newcomer", "Learner", "Wordsmith", "Linguist", "Lexicographer", "Sage", "Maestro", "Legend"]
 
 # key, icon, name, how to earn it
@@ -260,6 +263,36 @@ def init_db():
         )
         conn.execute("CREATE TABLE IF NOT EXISTS badges (key TEXT PRIMARY KEY, earned_at TEXT NOT NULL)")
 
+        # v4: spaced-repetition review queue, weekly challenges, app settings
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS reviews (
+                   word TEXT PRIMARY KEY,
+                   due TEXT NOT NULL,
+                   interval INTEGER NOT NULL DEFAULT 0,
+                   reps INTEGER NOT NULL DEFAULT 0,
+                   lapses INTEGER NOT NULL DEFAULT 0,
+                   flagged INTEGER NOT NULL DEFAULT 0,
+                   updated_at TEXT NOT NULL
+               )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS review_log (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   word TEXT NOT NULL,
+                   result TEXT NOT NULL,
+                   created_at TEXT NOT NULL
+               )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS challenge_done (
+                   key TEXT NOT NULL,
+                   week TEXT NOT NULL,
+                   earned_at TEXT NOT NULL,
+                   PRIMARY KEY (key, week)
+               )"""
+        )
+        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
         # one-time backfill so existing users keep credit for what they already did
         if conn.execute("SELECT COUNT(*) FROM xp_log").fetchone()[0] == 0:
             seen = set()
@@ -305,8 +338,9 @@ def contains_word(sentence, word):
 
 def check_sentence(sentence, word, exclude_id=None):
     """Returns (ok, message)."""
-    if len(sentence.split()) < 4:
-        return False, "Write a full sentence (at least 4 words)."
+    minimum = sentence_min_words()
+    if len(sentence.split()) < minimum:
+        return False, f"Write a full sentence (at least {minimum} words on {get_difficulty()} difficulty)."
     if len(sentence) > MAX_LEN:
         return False, f"Keep it under {MAX_LEN} characters."
     if not contains_word(sentence, word):
@@ -404,53 +438,277 @@ def reward_sentence(word, sentence):
     return finish_reward(xp_before, goal_hit)
 
 
+# ------------------------------------------------------- settings & difficulty
+DIFFICULTIES = {
+    # name -> (quiz hint shown, minimum words in a sentence)
+    "easy":   ("full", 4),    # part of speech + definition as the hint
+    "medium": ("pos", 6),     # only the part of speech
+    "hard":   ("none", 8),    # no hint, longer sentences required
+}
+DEFAULT_DIFFICULTY = "easy"
+
+
+def get_setting(key, default=None):
+    with db() as conn:
+        r = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return r["value"] if r else default
+
+
+def set_setting(key, value):
+    with db() as conn:
+        conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                     "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+
+def get_difficulty():
+    d = get_setting("difficulty", DEFAULT_DIFFICULTY)
+    return d if d in DIFFICULTIES else DEFAULT_DIFFICULTY
+
+
+def sentence_min_words():
+    return DIFFICULTIES[get_difficulty()][1]
+
+
+# ------------------------------------------------------------- spaced review
+def today_date():
+    return datetime.date.today()
+
+
+def record_review_result(word, knew_it):
+    """SM-2-lite: 'know it' doubles the interval (min 1 day); 'again' resets to tomorrow."""
+    today = today_date()
+    with db() as conn:
+        row = conn.execute("SELECT * FROM reviews WHERE word = ?", (word,)).fetchone()
+        if knew_it:
+            interval = max(1, (row["interval"] or 0) * 2) if row else 1
+            reps = (row["reps"] or 0) + 1 if row else 1
+            lapses = row["lapses"] if row else 0
+            due = today + datetime.timedelta(days=interval)
+        else:
+            interval = 0
+            reps = row["reps"] if row else 0
+            lapses = (row["lapses"] or 0) + 1 if row else 1
+            due = today + datetime.timedelta(days=1)
+        conn.execute(
+            """INSERT INTO reviews (word, due, interval, reps, lapses, flagged, updated_at)
+               VALUES (?, ?, ?, ?, ?, 1, ?)
+               ON CONFLICT(word) DO UPDATE SET due=excluded.due, interval=excluded.interval,
+                   reps=excluded.reps, lapses=excluded.lapses, updated_at=excluded.updated_at""",
+            (word, due.isoformat(), interval, reps, lapses, now_str()))
+        conn.execute("INSERT INTO review_log (word, result, created_at) VALUES (?, ?, ?)",
+                     (word, "know" if knew_it else "again", now_str()))
+
+
+def flag_for_review(word):
+    today = today_date().isoformat()
+    with db() as conn:
+        conn.execute(
+            """INSERT INTO reviews (word, due, interval, reps, lapses, flagged, updated_at)
+               VALUES (?, ?, 0, 0, 0, 1, ?)
+               ON CONFLICT(word) DO UPDATE SET flagged=1,
+                   due=CASE WHEN due > ? THEN due ELSE ? END, updated_at=excluded.updated_at""",
+            (word, today, now_str(), today, today))
+
+
+def review_queue():
+    """Words due for review, most overdue first, then most-lapsed."""
+    today = today_date().isoformat()
+    with db() as conn:
+        return conn.execute(
+            "SELECT * FROM reviews WHERE due <= ? ORDER BY due, lapses DESC", (today,)).fetchall()
+
+
+def review_stats():
+    with db() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
+        due = conn.execute("SELECT COUNT(*) FROM reviews WHERE due <= ?",
+                           (today_date().isoformat(),)).fetchone()[0]
+    return {"total": total, "due": due}
+
+
+# ------------------------------------------------------------- weekly challenges
+def week_key(day=None):
+    y, w, _ = (day or today_date()).isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def week_start(day=None):
+    d = day or today_date()
+    return (d - datetime.timedelta(days=d.weekday())).isoformat()
+
+
+# key, icon, name, description, target, progress callable -> int
+CHALLENGES = [
+    ("w_sent5", "✍️", "Sentence Sprint", "Save 5 sentences this week", 5,
+     lambda s: s["week_sentences"]),
+    ("w_quiz10", "🧠", "Quiz Scholar", "Answer 10 quiz questions correctly this week", 10,
+     lambda s: s["week_quiz_right"]),
+    ("w_words3", "🧩", "Word Explorer", "Use 3 different words this week", 3,
+     lambda s: s["week_new_words"]),
+    ("w_review5", "🔁", "Memory Keeper", "Clear 5 reviews this week", 5,
+     lambda s: s["week_reviews_cleared"]),
+]
+
+
+def weekly_progress():
+    start = week_start()
+    with db() as conn:
+        ws = conn.execute("SELECT COUNT(*) FROM sentences WHERE created_at >= ?",
+                          (start,)).fetchone()[0]
+        wq = conn.execute("SELECT COUNT(*) FROM quiz_results WHERE correct = 1 AND created_at >= ?",
+                          (start,)).fetchone()[0]
+        wnw = conn.execute("SELECT COUNT(DISTINCT note) FROM xp_log "
+                           "WHERE reason = 'new_word' AND created_at >= ?", (start,)).fetchone()[0]
+        wrc = conn.execute("SELECT COUNT(*) FROM review_log WHERE result = 'know' AND created_at >= ?",
+                           (start,)).fetchone()[0]
+        done = {r["key"] for r in conn.execute("SELECT key FROM challenge_done WHERE week = ?",
+                                               (week_key(),))}
+    return {"week_sentences": ws, "week_quiz_right": wq, "week_new_words": wnw,
+            "week_reviews_cleared": wrc, "done": done}
+
+
+def award_weekly():
+    """Grant challenge XP for anything completed this week. Returns newly completed keys."""
+    prog = weekly_progress()
+    stats = prog
+    new = []
+    with db() as conn:
+        for key, icon, name, desc, target, metric in CHALLENGES:
+            if key in prog["done"] or metric(stats) < target:
+                continue
+            conn.execute("INSERT OR IGNORE INTO challenge_done (key, week, earned_at) VALUES (?, ?, ?)",
+                         (key, week_key(), now_str()))
+            add_xp(conn, "challenge", note=name)
+            new.append(key)
+    return new
+
+
+def weekly_status():
+    award_weekly()
+    prog = weekly_progress()
+    out = []
+    for key, icon, name, desc, target, metric in CHALLENGES:
+        cur = metric(prog)
+        out.append({"key": key, "icon": icon, "name": name, "desc": desc, "target": target,
+                    "cur": min(cur, target), "done": key in prog["done"] or cur >= target})
+    return out
+
+
 # --------------------------------------------------------------------- html
 e = html.escape
 
 CSS = """
 :root {
-  --bs-body-bg:#f4f7fe; --bs-body-color:#3b4660; --bs-primary:#6d8dfa; --bs-primary-rgb:109,141,250;
-  --bs-link-color:#4f6df0; --bs-link-hover-color:#3f58cc; --soft:#e3e9f7;
+  --accent:#6d8dfa; --accent-deep:#4f6df0; --accent-ink:#3f58cc; --soft:#e3e9f7;
+  --ink:#3b4660; --muted:#8590ab; --card:#fff; --tile:#f7f9ff; --badge-bg:#fffdf5;
+  --bg1:#f4f7fe; --bg2:#fcf6fb; --nav-bg:rgba(255,255,255,.88);
+  --bs-body-bg:var(--bg1); --bs-body-color:var(--ink); --bs-primary:var(--accent);
+  --bs-primary-rgb:109,141,250; --bs-link-color:var(--accent-deep); --bs-link-hover-color:var(--accent-ink);
+  --hero:linear-gradient(135deg,#e8efff 0%,#fbeeff 55%,#fff3e3 100%);
+  --xp-grad:linear-gradient(90deg,#6d8dfa,#a78bfa); --goal-grad:linear-gradient(90deg,#34d399,#86efac);
+  --chip-grad:linear-gradient(135deg,#6d8dfa,#a78bfa);
 }
-body { background: linear-gradient(180deg,#f4f7fe 0%,#fcf6fb 100%) fixed; min-height:100vh; }
-.app-nav { background:rgba(255,255,255,.88); backdrop-filter:blur(8px); border-bottom:1px solid var(--soft); }
-.app-nav .brand { font-weight:700; color:#4f6df0; text-decoration:none; letter-spacing:.02em; }
-.app-nav a.link { color:#55627f; text-decoration:none; font-weight:500; }
-.app-nav a.link:hover { color:#4f6df0; }
-.btn-primary { --bs-btn-bg:#6d8dfa; --bs-btn-border-color:#6d8dfa; --bs-btn-color:#fff;
-  --bs-btn-hover-bg:#5a7bf0; --bs-btn-hover-border-color:#5a7bf0; --bs-btn-hover-color:#fff;
-  --bs-btn-active-bg:#4f6df0; --bs-btn-active-border-color:#4f6df0; --bs-btn-active-color:#fff; }
-.btn-soft { --bs-btn-bg:#fff; --bs-btn-border-color:var(--soft); --bs-btn-color:#4f6df0;
-  --bs-btn-hover-bg:#eef2ff; --bs-btn-hover-border-color:#cdd8fb; --bs-btn-hover-color:#3f58cc;
-  --bs-btn-active-bg:#e3eaff; --bs-btn-active-border-color:#cdd8fb; --bs-btn-active-color:#3f58cc; }
-.card { border:1px solid var(--soft); border-radius:1.1rem; box-shadow:0 2px 12px rgba(80,100,160,.06); background:#fff; }
-.hero { background:linear-gradient(135deg,#e8efff 0%,#fbeeff 55%,#fff3e3 100%); }
+[data-theme="midnight"] {
+  --accent:#8ea2ff; --accent-deep:#b9c6ff; --accent-ink:#dbe4ff; --soft:#2a3350;
+  --ink:#dfe4f5; --muted:#93a0c4; --card:#171d2e; --tile:#1d2540; --badge-bg:#2a2416;
+  --bg1:#0f1420; --bg2:#191430; --nav-bg:rgba(15,20,32,.85);
+  --bs-primary-rgb:142,162,255;
+  --hero:linear-gradient(135deg,#1c2450 0%,#2a1c50 55%,#3a2438 100%);
+  --xp-grad:linear-gradient(90deg,#8ea2ff,#c4b5fd); --goal-grad:linear-gradient(90deg,#34d399,#6ee7b7);
+  --chip-grad:linear-gradient(135deg,#8ea2ff,#c4b5fd);
+}
+[data-theme="forest"] {
+  --accent:#2f9e6e; --accent-deep:#1f7a53; --accent-ink:#14573c; --soft:#dcefe4;
+  --ink:#22392c; --muted:#6b8577; --card:#fff; --tile:#f0f8f3; --badge-bg:#fffdf5;
+  --bg1:#f2f7f0; --bg2:#eef7f2; --nav-bg:rgba(255,255,255,.88);
+  --bs-primary-rgb:47,158,110;
+  --hero:linear-gradient(135deg,#e2f4e8 0%,#e8f4ec 55%,#fdf3e0 100%);
+  --xp-grad:linear-gradient(90deg,#2f9e6e,#6ee7a0); --goal-grad:linear-gradient(90deg,#0ea5e9,#67e8f9);
+  --chip-grad:linear-gradient(135deg,#2f9e6e,#6ee7a0);
+}
+[data-theme="sunset"] {
+  --accent:#e2703a; --accent-deep:#c2531f; --accent-ink:#8f3a12; --soft:#fbe3d8;
+  --ink:#4a2c1c; --muted:#a08070; --card:#fff; --tile:#fdf6f1; --badge-bg:#fffdf5;
+  --bg1:#fff7f2; --bg2:#fdf1ec; --nav-bg:rgba(255,255,255,.88);
+  --bs-primary-rgb:226,112,58;
+  --hero:linear-gradient(135deg,#ffe4d1 0%,#ffd9e8 55%,#fff3e3 100%);
+  --xp-grad:linear-gradient(90deg,#e2703a,#fbbf24); --goal-grad:linear-gradient(90deg,#f59e0b,#fde68a);
+  --chip-grad:linear-gradient(135deg,#e2703a,#fbbf24);
+}
+body { background: linear-gradient(180deg,var(--bg1) 0%,var(--bg2) 100%) fixed; min-height:100vh; color:var(--bs-body-color); }
+.app-nav { background:var(--nav-bg); backdrop-filter:blur(8px); border-bottom:1px solid var(--soft); }
+.app-nav .brand { font-weight:700; color:var(--accent-deep); text-decoration:none; letter-spacing:.02em; }
+.app-nav a.link { color:var(--muted); text-decoration:none; font-weight:500; }
+.app-nav a.link:hover { color:var(--accent-deep); }
+.btn-primary { --bs-btn-bg:var(--accent); --bs-btn-border-color:var(--accent); --bs-btn-color:#fff;
+  --bs-btn-hover-bg:var(--accent-deep); --bs-btn-hover-border-color:var(--accent-deep); --bs-btn-hover-color:#fff;
+  --bs-btn-active-bg:var(--accent-ink); --bs-btn-active-border-color:var(--accent-ink); --bs-btn-active-color:#fff; }
+.btn-soft { --bs-btn-bg:var(--card); --bs-btn-border-color:var(--soft); --bs-btn-color:var(--accent-deep);
+  --bs-btn-hover-bg:var(--soft); --bs-btn-hover-border-color:var(--soft); --bs-btn-hover-color:var(--accent-ink);
+  --bs-btn-active-bg:var(--soft); --bs-btn-active-border-color:var(--soft); --bs-btn-active-color:var(--accent-ink); }
+.card { border:1px solid var(--soft); border-radius:1.1rem; box-shadow:0 2px 12px rgba(80,100,160,.06); background:var(--card); color:var(--bs-body-color); }
+.hero { background:var(--hero); }
 .word-title { font-family:Georgia,'Times New Roman',serif; font-size:clamp(2.6rem,6vw,4rem); line-height:1.05; }
-.example-box { background:rgba(255,255,255,.75); border:1px solid rgba(109,141,250,.25); border-radius:.9rem; }
-.speak { border:1px solid var(--soft); background:#fff; border-radius:2rem; padding:.1rem .6rem; font-size:1rem; vertical-align:middle; }
-.speak:hover { background:#eef2ff; }
-.xp-bar { height:.85rem; background:#e8edfb; border-radius:1rem; }
-.xp-bar .progress-bar { background:linear-gradient(90deg,#6d8dfa,#a78bfa); border-radius:1rem; }
-.goal-bar .progress-bar { background:linear-gradient(90deg,#34d399,#86efac); border-radius:1rem; }
+.example-box { background:rgba(127,127,127,.08); background:color-mix(in srgb, var(--card) 75%, transparent); border:1px solid color-mix(in srgb, var(--accent) 25%, transparent); border-radius:.9rem; }
+.speak { border:1px solid var(--soft); background:var(--card); border-radius:2rem; padding:.1rem .6rem; font-size:1rem; vertical-align:middle; }
+.speak:hover { background:var(--soft); }
+.xp-bar { height:.85rem; background:var(--soft); border-radius:1rem; }
+.xp-bar .progress-bar { background:var(--xp-grad); border-radius:1rem; }
+.goal-bar .progress-bar { background:var(--goal-grad); border-radius:1rem; }
 .level-chip { width:3.2rem; height:3.2rem; border-radius:50%; display:flex; align-items:center; justify-content:center;
-  font-weight:700; font-size:1.3rem; color:#fff; background:linear-gradient(135deg,#6d8dfa,#a78bfa); }
-.stat-tile { background:#f7f9ff; border:1px solid var(--soft); border-radius:.9rem; padding:.6rem; text-align:center; }
-.stat-tile strong { display:block; font-size:1.35rem; color:#4f6df0; }
-.stat-tile span { font-size:.68rem; letter-spacing:.06em; text-transform:uppercase; color:#8590ab; }
-.badge-tile { text-align:center; border:1px solid var(--soft); border-radius:.9rem; padding:.55rem .25rem; background:#fffdf5; height:100%; }
+  font-weight:700; font-size:1.3rem; color:#fff; background:var(--chip-grad); }
+.stat-tile { background:var(--tile); border:1px solid var(--soft); border-radius:.9rem; padding:.6rem; text-align:center; color:var(--bs-body-color); }
+.stat-tile strong { display:block; font-size:1.35rem; color:var(--accent-deep); }
+.stat-tile span { font-size:.68rem; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); }
+.badge-tile { text-align:center; border:1px solid var(--soft); border-radius:.9rem; padding:.55rem .25rem; background:var(--badge-bg); height:100%; color:var(--bs-body-color); }
 .badge-tile .ico { font-size:1.6rem; line-height:1.1; }
 .badge-tile .nm { font-size:.68rem; font-weight:600; line-height:1.15; }
-.badge-tile.locked { filter:grayscale(1); opacity:.4; background:#f7f9ff; }
+.badge-tile.locked { filter:grayscale(1); opacity:.4; background:var(--tile); }
 mark { background:#fef3b0; color:inherit; padding:0 .15rem; border-radius:.25rem; }
 .sentence-row { border-color:var(--soft) !important; }
-.sentence-row .when { font-size:.72rem; color:#8590ab; }
-textarea.form-control, input.form-control { border-color:var(--soft); background:#fbfcff; }
-textarea.form-control:focus, input.form-control:focus { border-color:#9db2fb; box-shadow:0 0 0 .2rem rgba(109,141,250,.18); }
-.table > :not(caption) > * > * { background:transparent; }
+.sentence-row .when { font-size:.72rem; color:var(--muted); }
+textarea.form-control, input.form-control, select.form-control { border-color:var(--soft); background:var(--tile); color:var(--bs-body-color); }
+textarea.form-control:focus, input.form-control:focus, select.form-control:focus { border-color:var(--accent); box-shadow:0 0 0 .2rem color-mix(in srgb, var(--accent) 18%, transparent); }
+.table > :not(caption) > * > * { background:transparent; color:var(--bs-body-color); }
 .quote { font-size:1.35rem; font-family:Georgia,serif; }
-.list-group-item.opt { border-color:var(--soft); border-radius:.8rem !important; margin-bottom:.5rem; cursor:pointer; }
-.list-group-item.opt:hover { background:#eef2ff; }
+.list-group-item.opt { border-color:var(--soft); border-radius:.8rem !important; margin-bottom:.5rem; cursor:pointer; background:var(--card); color:var(--bs-body-color); }
+.list-group-item.opt:hover { background:var(--soft); }
 .alert { border-radius:.9rem; }
+.text-secondary { color:var(--muted) !important; }
+.small.text-secondary, .text-secondary.small { color:var(--muted) !important; }
+
+/* weekly challenges */
+.challenge-row { display:flex; align-items:center; gap:.6rem; padding:.4rem 0; border-bottom:1px dashed var(--soft); }
+.challenge-row:last-child { border-bottom:none; }
+.challenge-row .c-name { font-weight:600; font-size:.85rem; }
+.challenge-row .c-desc { font-size:.72rem; color:var(--muted); }
+.challenge-row.done .c-name { color:#16a34a; }
+[data-theme="midnight"] .challenge-row.done .c-name { color:#4ade80; }
+.challenge-row .c-pct { font-size:.72rem; color:var(--muted); min-width:2.4rem; text-align:right; }
+
+/* difficulty + theme pickers */
+.picker { display:inline-flex; border:1px solid var(--soft); border-radius:2rem; overflow:hidden; }
+.picker button, .picker select { border:none; background:var(--card); color:var(--muted); font-size:.8rem; padding:.25rem .7rem; }
+.picker button.on, .picker select:focus { background:var(--accent); color:#fff; }
+.picker select { cursor:pointer; }
+
+/* level-up celebration overlay */
+.lvlup { position:fixed; inset:0; z-index:2000; display:flex; align-items:center; justify-content:center;
+  background:rgba(10,14,30,.55); backdrop-filter:blur(3px); animation:lvlup-fade .3s ease; }
+.lvlup-card { background:var(--card); color:var(--bs-body-color); border-radius:1.4rem; padding:2.2rem 2.6rem;
+  text-align:center; box-shadow:0 20px 60px rgba(0,0,0,.35); animation:lvlup-pop .55s cubic-bezier(.2,1.6,.4,1); position:relative; overflow:hidden; }
+.lvlup-card .big { font-size:3rem; animation:lvlup-wiggle 1s ease-in-out infinite; }
+.lvlup-card h2 { margin:.4rem 0 .2rem; }
+.confetti { position:absolute; top:-12px; width:9px; height:15px; border-radius:2px; opacity:.95;
+  animation:lvlup-fall linear forwards; }
+@keyframes lvlup-fade { from{opacity:0} to{opacity:1} }
+@keyframes lvlup-pop { 0%{transform:scale(.4);opacity:0} 100%{transform:scale(1);opacity:1} }
+@keyframes lvlup-wiggle { 0%,100%{transform:rotate(-8deg) scale(1)} 50%{transform:rotate(8deg) scale(1.15)} }
+@keyframes lvlup-fall { to { transform:translateY(110vh) rotate(720deg); opacity:.6; } }
+
+/* review cards */
+.review-card .word-big { font-family:Georgia,serif; font-size:2rem; }
+.review-due-pill { font-size:.7rem; }
 """
 
 JS = """
@@ -462,6 +720,46 @@ document.addEventListener('click', function (ev) {
   u.lang = 'en-US'; u.rate = 0.85;
   speechSynthesis.cancel(); speechSynthesis.speak(u);
 });
+
+/* theme switcher: buttons with data-theme-set */
+document.addEventListener('click', function (ev) {
+  var t = ev.target.closest('[data-theme-set]');
+  if (!t) return;
+  var theme = t.dataset.themeSet;
+  document.documentElement.dataset.theme = theme === 'default' ? '' : theme;
+  if (theme === 'default') delete document.documentElement.dataset.theme;
+  try { localStorage.setItem('wotd-theme', theme); } catch (err) {}
+  document.querySelectorAll('[data-theme-set]').forEach(function (x) {
+    x.classList.toggle('on', x === t);
+  });
+});
+(function () {
+  try {
+    var saved = localStorage.getItem('wotd-theme');
+    if (saved && saved !== 'default') document.documentElement.dataset.theme = saved;
+    document.querySelectorAll('[data-theme-set]').forEach(function (x) {
+      x.classList.toggle('on', x.dataset.themeSet === (saved || 'default'));
+    });
+  } catch (err) {}
+})();
+
+/* level-up celebration overlay (rendered server-side when a level is gained) */
+(function () {
+  var ov = document.getElementById('lvlup');
+  if (!ov) return;
+  var colors = ['#6d8dfa', '#a78bfa', '#34d399', '#fbbf24', '#f472b6', '#38bdf8'];
+  for (var i = 0; i < 60; i++) {
+    var c = document.createElement('div');
+    c.className = 'confetti';
+    c.style.left = Math.random() * 100 + '%';
+    c.style.background = colors[i % colors.length];
+    c.style.animationDuration = (2.2 + Math.random() * 2) + 's';
+    c.style.animationDelay = (Math.random() * 0.8) + 's';
+    ov.querySelector('.lvlup-card').appendChild(c);
+  }
+  setTimeout(function () { ov.style.transition = 'opacity .5s'; ov.style.opacity = '0';
+    setTimeout(function () { ov.remove(); }, 550); }, 4200);
+})();
 """
 
 
@@ -475,7 +773,7 @@ def progress_bar(pct, wrapper_class="xp-bar"):
             f'aria-valuemax="100"><div class="progress-bar" style="width:{pct}%"></div></div>')
 
 
-def side_html(s, lv):
+def side_html(s, lv, back="/"):
     goal_pct = min(100, int(100 * s["today"] / DAILY_GOAL))
     goal_done = s["today"] >= DAILY_GOAL
     tiles = "".join(
@@ -515,8 +813,38 @@ def side_html(s, lv):
   <div class="card mb-4"><div class="card-body"><div class="row g-2">{tiles}</div></div></div>
 
   <div class="card mb-4"><div class="card-body">
-    <h2 class="h6 mb-3">🏅 Badges <span class="text-secondary fw-normal">({len(s['badges'])}/{len(BADGES)})</span></h2>
-    <div class="row g-2">{badge_tiles}</div>
+    <h2 class="h6 mb-1">🏅 Badges <span class="text-secondary fw-normal">({len(s['badges'])}/{len(BADGES)})</span></h2>
+    <div class="row g-2 mt-1">{badge_tiles}</div>
+  </div></div>
+
+  <div class="card mb-4"><div class="card-body">
+    <h2 class="h6 mb-1">📅 Weekly challenges <span class="text-secondary fw-normal">({week_key()})</span></h2>
+    <div class="small text-secondary mb-2">Finish one for <b>+{XP['challenge']} XP</b></div>
+    {"".join(
+        f'<div class="challenge-row{" done" if c["done"] else ""}">'
+        f'<span>{"✅" if c["done"] else c["icon"]}</span>'
+        f'<div class="flex-grow-1"><div class="c-name">{e(c["name"])}</div>'
+        f'<div class="c-desc">{e(c["desc"])}</div>'
+        f'{progress_bar(int(100 * c["cur"] / c["target"])) if not c["done"] else ""}</div>'
+        f'<span class="c-pct">{c["cur"]}/{c["target"]}</span></div>'
+        for c in weekly_status())}
+  </div></div>
+
+  <div class="card mb-4"><div class="card-body">
+    <h2 class="h6 mb-2">⚙️ Difficulty</h2>
+    <form method="post" action="/settings">
+      <input type="hidden" name="back" value="{e(back)}">
+      <select class="form-select form-select-sm mb-2" name="difficulty" onchange="this.form.submit()">
+        {"".join(
+            f'<option value="{k}"{" selected" if k == get_difficulty() else ""}>{k.capitalize()} — {desc}</option>'
+            for k, desc in [
+                ("easy", "full quiz hints · {0}-word sentences".format(DIFFICULTIES["easy"][1])),
+                ("medium", "part-of-speech hints only · {0}-word sentences".format(DIFFICULTIES["medium"][1])),
+                ("hard", "no hints · {0}-word sentences".format(DIFFICULTIES["hard"][1])),
+            ])}
+      </select>
+    </form>
+    <div class="small text-secondary">Changes quiz hints and the minimum sentence length.</div>
   </div></div>
 
   <div class="card mb-4"><div class="card-body">
@@ -527,18 +855,19 @@ def side_html(s, lv):
         <li>Sentence of {LONG_SENTENCE_WORDS}+ words: <b>+{XP['long']}</b></li>
         <li>Reach the daily goal: <b>+{XP['goal']}</b></li>
         <li>Right quiz answer: <b>+{XP['quiz']}</b></li>
+        <li>Weekly challenge: <b>+{XP['challenge']}</b></li>
       </ul></details>
   </div></div>"""
 
 
-def layout(body, title="Word of the Day", side=True):
+def layout(body, title="Word of the Day", side=True, current_path="/"):
     s = get_stats()
     lv = level_info(s["xp"])
     css, js = asset("bootstrap.min.css", BOOTSTRAP_CSS_CDN), asset("bootstrap.bundle.min.js", BOOTSTRAP_JS_CDN)
     main_cls, aside = "col-12", ""
     if side:
         main_cls = "col-lg-8 col-xl-9"
-        aside = f'<aside class="col-lg-4 col-xl-3">{side_html(s, lv)}</aside>'
+        aside = f'<aside class="col-lg-4 col-xl-3">{side_html(s, lv, back=current_path)}</aside>'
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -549,7 +878,13 @@ def layout(body, title="Word of the Day", side=True):
 <nav class="app-nav sticky-top py-2"><div class="container-fluid px-3 px-lg-5 d-flex flex-wrap align-items-center gap-3">
   <a class="brand fs-5 me-auto" href="/">📖 Word of the Day</a>
   <div class="d-flex flex-wrap gap-3"><a class="link" href="/">Today</a><a class="link" href="/words">Words</a>
-    <a class="link" href="/quiz">Quiz</a><a class="link" href="/export.csv">Export</a></div>
+    <a class="link" href="/quiz">Quiz</a><a class="link" href="/review">Review</a><a class="link" href="/export.csv">Export</a></div>
+  <div class="picker" role="group" aria-label="Theme">
+    <button type="button" data-theme-set="default" title="Default theme">⚪</button>
+    <button type="button" data-theme-set="midnight" title="Midnight theme">🌙</button>
+    <button type="button" data-theme-set="forest" title="Forest theme">🌲</button>
+    <button type="button" data-theme-set="sunset" title="Sunset theme">🌅</button>
+  </div>
   <span class="badge rounded-pill bg-primary-subtle text-primary-emphasis fs-6 fw-semibold">Lv {lv['level']} · {lv['xp']} XP · 🔥 {s['streak']}</span>
 </div></nav>
 <main class="container-fluid px-3 px-lg-5 py-4"><div class="row g-4">
@@ -574,9 +909,14 @@ def celebrate(head, xp=0, lvl=None, badge_keys=(), goal=False):
         icon, name, desc = BADGE_INFO[k]
         bits.append(f"🏅 New badge: {icon} <b>{e(name)}</b> — {e(desc)}")
     extra = "".join(f'<div class="mt-1">{b}</div>' for b in bits)
+    overlay = ""
+    if lvl:
+        overlay = (f'<div class="lvlup" id="lvlup"><div class="lvlup-card">'
+                   f'<div class="big">🎉</div><h2 class="h3 mb-0">Level {lvl}!</h2>'
+                   f'<div class="text-secondary">You are now a {e(title_for(lvl))}</div></div></div>')
     return (f'<div class="alert alert-success alert-dismissible fade show" role="alert">'
             f'<div class="fw-semibold">{e(head)}</div>{extra}'
-            f'<button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button></div>')
+            f'<button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button></div>{overlay}')
 
 
 def celebrate_from_query(query):
@@ -672,6 +1012,9 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
         <a class="btn btn-sm btn-soft" href="/?i={prev_i}">← Previous</a>
         <a class="btn btn-sm btn-soft" href="/?i={next_i}">Next →</a>
         <a class="btn btn-sm btn-soft" href="/random">🎲 Random</a>{today_btn}
+        <form method="post" action="/flag" class="d-inline">
+          <input type="hidden" name="i" value="{index}"><input type="hidden" name="back" value="{e(back)}">
+          <button class="btn btn-sm btn-soft" type="submit" title="Add to spaced-repetition review">🔁 Review</button></form>
       </div>
     </div>
   </div></div></div>
@@ -700,7 +1043,7 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
       <ul class="list-group list-group-flush">{items}</ul>
     </div></div></div>
   </div>"""
-    return layout(body, f"{word} · Word of the Day")
+    return layout(body, f"{word} · Word of the Day", current_path=back)
 
 
 def render_words():
@@ -728,7 +1071,7 @@ def render_words():
       <thead><tr><th>#</th><th>Word</th><th>Phonetic</th><th>Type</th><th class="d-none d-md-table-cell">Definition</th><th class="text-end">Sentences</th></tr></thead>
       <tbody>{rows}</tbody></table></div>
   </div></div>"""
-    return layout(body, "All words")
+    return layout(body, "All words", current_path="/words")
 
 
 def render_quiz(result=None):
@@ -750,7 +1093,7 @@ def render_quiz(result=None):
     <a class="btn btn-primary" href="/quiz">Next question →</a>
     <a class="btn btn-soft" href="/?i={idx}">Write a sentence with it</a>
   </div></div>"""
-        return layout(body, "Quiz")
+        return layout(body, "Quiz", current_path="/quiz")
 
     idx = random.randrange(len(WORDS))
     options = [idx] + random.sample([i for i in range(len(WORDS)) if i != idx], 3)
@@ -760,16 +1103,67 @@ def render_quiz(result=None):
     radios = "".join(
         f'<label class="list-group-item opt"><input class="form-check-input me-2" type="radio" name="choice" '
         f'value="{e(WORDS[o][0])}" required> {e(WORDS[o][0])}</label>' for o in options)
+    hint_kind = DIFFICULTIES[get_difficulty()][0]
+    hint = {"full": f'Hint: ({e(pos)}) {e(definition)}',
+            "pos": f'Hint: ({e(pos)})',
+            "none": ""}[hint_kind]
+    hint_html = f'<p class="text-secondary">{hint}</p>' if hint else ""
     body = f"""<div class="card"><div class="card-body p-4">
     <h1 class="h4 mb-1">🧠 Quiz: fill in the blank</h1>
-    <p class="small text-secondary">+{XP['quiz']} XP for each correct answer</p>
+    <p class="small text-secondary">+{XP['quiz']} XP for each correct answer · difficulty: {e(get_difficulty())}</p>
     <p class="quote">“{blanked}”</p>
-    <p class="text-secondary">Hint: ({e(pos)}) {e(definition)}</p>
+    {hint_html}
     <form method="post" action="/quiz"><input type="hidden" name="i" value="{idx}">
       <div class="list-group list-group-flush mb-3">{radios}</div>
       <button class="btn btn-primary px-4" type="submit">Check answer</button></form>
   </div></div>"""
-    return layout(body, "Quiz")
+    return layout(body, "Quiz", current_path="/quiz")
+
+
+def render_review():
+    queue = review_queue()
+    stats = review_stats()
+    if not queue:
+        empty = "" if stats["total"] else "No words in your review list yet — miss a quiz answer or tap 🔁 Review on a word."
+        body = f"""<div class="card"><div class="card-body p-4 text-center py-5">
+      <div class="fs-1 mb-2">🎉</div>
+      <h1 class="h4">All caught up!</h1>
+      <p class="text-secondary">{empty or "Nothing is due right now. Words you struggle with will reappear here."}</p>
+      <a class="btn btn-primary" href="/quiz">Take the quiz</a>
+      <a class="btn btn-soft" href="/">Back to today</a>
+    </div></div>"""
+        return layout(body, "Review", current_path="/review")
+
+    cards = ""
+    for r in queue:
+        i = WORD_INDEX.get(r["word"])
+        word, phon, pos, definition, example = WORDS[i] if i is not None else (r["word"], "", "", "", "")
+        due_label = "due today" if r["due"] == today_date().isoformat() else f"due {r['due']}"
+        cards += f"""<div class="card review-card mb-3"><div class="card-body">
+      <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
+        <div><span class="word-big fw-semibold">{e(word)}</span>
+          <button class="speak" data-speak="{e(word)}" title="Hear the word" type="button">🔊</button>
+          {f'<div class="text-secondary">{e(phon)}</div>' if phon else ""}</div>
+        <span class="badge rounded-pill bg-warning-subtle text-warning-emphasis review-due-pill">{due_label} · {r['lapses']} lapse{'s' if r['lapses'] != 1 else ''}</span>
+      </div>
+      <div class="fst-italic text-primary">{e(pos)}</div>
+      <p>{e(definition)}</p>
+      <div class="example-box p-3">“{highlight(example, word) if example else ''}”</div>
+      <div class="d-flex gap-2 mt-3">
+        <form method="post" action="/review"><input type="hidden" name="word" value="{e(word)}">
+          <input type="hidden" name="result" value="know">
+          <button class="btn btn-success" type="submit">✓ I know it</button></form>
+        <form method="post" action="/review"><input type="hidden" name="word" value="{e(word)}">
+          <input type="hidden" name="result" value="again">
+          <button class="btn btn-outline-danger" type="submit">↻ Still learning</button></form>
+        {f'<a class="btn btn-soft ms-auto" href="/?i={i}">Write a sentence</a>' if i is not None else ""}
+      </div></div></div>"""
+
+    body = f"""<h1 class="h4 mb-1">🔁 Spaced-repetition review</h1>
+  <p class="text-secondary">{stats['due']} word{'s' if stats['due'] != 1 else ''} due · {stats['total']} in your review list.
+    Words return at growing intervals — say “I know it” to push them further out.</p>
+  {cards}"""
+    return layout(body, "Review", current_path="/review")
 
 
 def render_edit(row, error="", draft=None):
@@ -842,6 +1236,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(render_words())
         elif url.path == "/quiz":
             self.send_body(render_quiz())
+        elif url.path == "/review":
+            self.send_body(render_review())
         elif url.path == "/edit":
             row = self.get_row(query.get("id"))
             self.send_body(render_edit(row)) if row else self.not_found()
@@ -916,18 +1312,45 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_body(render_edit(row, error, draft=sentence))
 
+        elif path == "/flag":
+            index = parse_index(form.get("i"))
+            flag_for_review(WORDS[index][0])
+            self.redirect(safe_back(form.get("back")) or f"/?i={index}")
+
+        elif path == "/review":
+            word = form.get("word", "")
+            result = form.get("result", "")
+            if word in WORD_INDEX and result in ("know", "again"):
+                record_review_result(word, result == "know")
+            self.redirect("/review")
+
+        elif path == "/settings":
+            d = form.get("difficulty", "")
+            if d in DIFFICULTIES:
+                set_setting("difficulty", d)
+            self.redirect(safe_back(form.get("back")))
+
         elif path == "/quiz":
             idx = parse_index(form.get("i"))
             choice = form.get("choice", "")
             if choice not in WORD_INDEX:
                 return self.redirect("/quiz")
             correct = choice == WORDS[idx][0]
+            quiz_word = WORDS[idx][0]
             xp_before = total_xp()
             with db() as conn:
                 conn.execute("INSERT INTO quiz_results (word, correct, created_at) VALUES (?, ?, ?)",
-                             (WORDS[idx][0], int(correct), now_str()))
+                             (quiz_word, int(correct), now_str()))
                 if correct:
-                    add_xp(conn, "quiz", note=WORDS[idx][0])
+                    add_xp(conn, "quiz", note=quiz_word)
+                    has_review = conn.execute("SELECT 1 FROM reviews WHERE word = ?",
+                                              (quiz_word,)).fetchone() is not None
+                else:
+                    has_review = True  # a wrong answer always puts the word in review
+            # feed the spaced-repetition queue: a wrong answer always lapses the word;
+            # a correct answer only counts if the word is already being tracked
+            if not correct or has_review:
+                record_review_result(quiz_word, correct)
             reward = finish_reward(xp_before)
             self.send_body(render_quiz({"idx": idx, "choice": choice, "correct": correct, "reward": reward}))
 
