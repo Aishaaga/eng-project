@@ -709,6 +709,55 @@ textarea.form-control:focus, input.form-control:focus, select.form-control:focus
 /* review cards */
 .review-card .word-big { font-family:Georgia,serif; font-size:2rem; }
 .review-due-pill { font-size:.7rem; }
+
+/* ---------- professional polish ---------- */
+body { -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility; }
+a { transition:color .15s ease; }
+.card { transition:box-shadow .25s ease, border-color .25s ease; }
+.card:hover { box-shadow:0 6px 22px rgba(80,100,160,.10); }
+.btn { transition:transform .12s ease, box-shadow .2s ease, background-color .2s ease; }
+.btn:active { transform:translateY(1px) scale(.98); }
+.btn-soft:hover { box-shadow:0 3px 10px rgba(80,100,160,.12); }
+.progress-bar { transition:width .7s cubic-bezier(.2,.8,.3,1); }
+.list-group-item.opt { transition:background-color .15s ease, transform .12s ease; }
+.list-group-item.opt:active { transform:scale(.99); }
+.badge-tile, .stat-tile { transition:transform .18s ease, box-shadow .18s ease; }
+.badge-tile:hover, .stat-tile:hover { transform:translateY(-2px); box-shadow:0 5px 14px rgba(80,100,160,.10); }
+.app-nav .link { transition:color .15s ease; }
+aside { align-self:flex-start; }
+@media (min-width:992px) { aside { position:sticky; top:92px; } }
+::selection { background:color-mix(in srgb, var(--accent) 30%, transparent); }
+
+/* toasts */
+.toast-wrap { position:fixed; top:84px; right:16px; z-index:2100; display:flex; flex-direction:column; gap:.55rem;
+  max-width:min(360px, calc(100vw - 32px)); }
+.toast-item { background:var(--card); color:var(--bs-body-color); border:1px solid var(--soft);
+  border-left:4px solid var(--accent); border-radius:.85rem; padding:.7rem .9rem;
+  box-shadow:0 10px 30px rgba(15,23,42,.18); display:flex; gap:.65rem; align-items:flex-start;
+  animation:toast-in .38s cubic-bezier(.2,1.4,.4,1); cursor:pointer; }
+.toast-item .t-ico { font-size:1.35rem; line-height:1.1; }
+.toast-item .t-title { font-weight:600; font-size:.9rem; line-height:1.25; }
+.toast-item .t-sub { font-size:.78rem; color:var(--muted); line-height:1.35; }
+.toast-item.gold { border-left-color:#d97706; }
+.toast-item.green { border-left-color:#16a34a; }
+.toast-item.leaving { transition:opacity .3s ease, transform .3s ease; opacity:0; transform:translateX(30px); }
+@keyframes toast-in { from { opacity:0; transform:translateX(48px) scale(.95); } to { opacity:1; transform:none; } }
+
+/* activity heatmap + charts */
+.heatmap { display:flex; gap:3px; overflow-x:auto; padding-bottom:4px; }
+.heat-col { display:flex; flex-direction:column; gap:3px; }
+.heat-cell { width:13px; height:13px; border-radius:3px; background:var(--soft); flex:none; }
+.heat-cell.h1 { background:color-mix(in srgb, var(--accent) 30%, var(--soft)); }
+.heat-cell.h2 { background:color-mix(in srgb, var(--accent) 55%, var(--soft)); }
+.heat-cell.h3 { background:color-mix(in srgb, var(--accent) 78%, var(--soft)); }
+.heat-cell.h4 { background:var(--accent); }
+.heat-cell.future { visibility:hidden; }
+.heat-legend { display:flex; align-items:center; gap:4px; font-size:.7rem; color:var(--muted); }
+.chart-box { width:100%; height:auto; display:block; }
+.chart-box polyline { fill:none; stroke:var(--accent-deep); stroke-width:2.5; stroke-linecap:round; stroke-linejoin:round; }
+.chart-box .area { fill:color-mix(in srgb, var(--accent) 14%, transparent); }
+.chart-box .dot { fill:var(--accent-deep); }
+.chart-box text { fill:var(--muted); font-size:10px; font-family:inherit; }
 """
 
 JS = """
@@ -760,6 +809,17 @@ document.addEventListener('click', function (ev) {
   setTimeout(function () { ov.style.transition = 'opacity .5s'; ov.style.opacity = '0';
     setTimeout(function () { ov.remove(); }, 550); }, 4200);
 })();
+
+/* toasts: click or auto-dismiss after 6s */
+document.querySelectorAll('.toast-item').forEach(function (t) {
+  var kill = function () {
+    if (t.classList.contains('leaving')) return;
+    t.classList.add('leaving');
+    setTimeout(function () { t.remove(); }, 320);
+  };
+  t.addEventListener('click', kill);
+  setTimeout(kill, 6000);
+});
 """
 
 
@@ -878,7 +938,7 @@ def layout(body, title="Word of the Day", side=True, current_path="/"):
 <nav class="app-nav sticky-top py-2"><div class="container-fluid px-3 px-lg-5 d-flex flex-wrap align-items-center gap-3">
   <a class="brand fs-5 me-auto" href="/">📖 Word of the Day</a>
   <div class="d-flex flex-wrap gap-3"><a class="link" href="/">Today</a><a class="link" href="/words">Words</a>
-    <a class="link" href="/quiz">Quiz</a><a class="link" href="/review">Review</a><a class="link" href="/export.csv">Export</a></div>
+    <a class="link" href="/quiz">Quiz</a><a class="link" href="/review">Review</a><a class="link" href="/progress">Progress</a><a class="link" href="/export.csv">Export</a></div>
   <div class="picker" role="group" aria-label="Theme">
     <button type="button" data-theme-set="default" title="Default theme">⚪</button>
     <button type="button" data-theme-set="midnight" title="Midnight theme">🌙</button>
@@ -897,26 +957,30 @@ def alert(message, kind="danger"):
     return f'<div class="alert alert-{kind}" role="alert">{e(message)}</div>' if message else ""
 
 
+def _toast(ico, title, sub="", kind=""):
+    sub_html = f'<div class="t-sub">{sub}</div>' if sub else ""
+    return (f'<div class="toast-item {kind}"><div class="t-ico">{ico}</div>'
+            f'<div><div class="t-title">{title}</div>{sub_html}</div></div>')
+
+
 def celebrate(head, xp=0, lvl=None, badge_keys=(), goal=False):
-    bits = []
+    """Reward feedback as stacked toast notifications (+ a big overlay on level-up)."""
+    toasts = [_toast("🎉", e(head))]
     if xp:
-        bits.append(f'<span class="badge rounded-pill bg-warning-subtle text-warning-emphasis border border-warning-subtle fs-6">+{xp} XP</span>')
+        toasts.append(_toast("⚡", f"+{xp} XP", "Added to your total", "gold"))
     if goal:
-        bits.append(f"🎯 Daily goal reached! (+{XP['goal']} XP bonus included)")
+        toasts.append(_toast("🎯", "Daily goal reached!", f"+{XP['goal']} XP bonus", "green"))
     if lvl:
-        bits.append(f"⬆️ <b>Level up!</b> You are now level {lvl}: {e(title_for(lvl))}")
+        toasts.append(_toast("⬆️", f"Level {lvl}: {e(title_for(lvl))}", "Keep it up!", "gold"))
     for k in badge_keys:
         icon, name, desc = BADGE_INFO[k]
-        bits.append(f"🏅 New badge: {icon} <b>{e(name)}</b> — {e(desc)}")
-    extra = "".join(f'<div class="mt-1">{b}</div>' for b in bits)
+        toasts.append(_toast(icon, f"Badge unlocked: {e(name)}", e(desc), "green"))
     overlay = ""
     if lvl:
         overlay = (f'<div class="lvlup" id="lvlup"><div class="lvlup-card">'
                    f'<div class="big">🎉</div><h2 class="h3 mb-0">Level {lvl}!</h2>'
                    f'<div class="text-secondary">You are now a {e(title_for(lvl))}</div></div></div>')
-    return (f'<div class="alert alert-success alert-dismissible fade show" role="alert">'
-            f'<div class="fw-semibold">{e(head)}</div>{extra}'
-            f'<button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button></div>{overlay}')
+    return f'<div class="toast-wrap">{"".join(toasts)}</div>{overlay}'
 
 
 def celebrate_from_query(query):
@@ -1166,6 +1230,138 @@ def render_review():
     return layout(body, "Review", current_path="/review")
 
 
+# ---------------------------------------------------------------- progress page
+def activity_map(weeks=20):
+    """XP earned per day, laid out as GitHub-style week columns (Mon-Sun).
+    Returns (columns, first_monday)."""
+    today = today_date()
+    start = today - datetime.timedelta(days=weeks * 7 - 1)
+    with db() as conn:
+        rows = conn.execute("SELECT date(created_at) d, SUM(points) p FROM xp_log "
+                            "WHERE created_at >= ? GROUP BY d", (start.isoformat(),)).fetchall()
+    pts = {r["d"]: r["p"] for r in rows}
+    maxp = max(pts.values(), default=1)
+    cols = []
+    first_monday = start - datetime.timedelta(days=start.weekday())  # Monday of the first (partial) week
+    d = first_monday
+    while d <= today:
+        col = []
+        for i in range(7):
+            day = d + datetime.timedelta(days=i)
+            if day > today:
+                col.append("future")
+            else:
+                v = pts.get(day.isoformat(), 0) if day >= start else 0
+                lvl = 0 if v == 0 else 1 if v <= maxp * .25 else 2 if v <= maxp * .5 else 3 if v <= maxp * .75 else 4
+                col.append(f"h{lvl}")
+        cols.append(col)
+        d += datetime.timedelta(days=7)
+    return cols, first_monday
+
+
+def xp_trend(days=30):
+    """Cumulative XP for each of the last `days` days, ending today."""
+    with db() as conn:
+        rows = conn.execute("SELECT date(created_at) d, SUM(points) p FROM xp_log GROUP BY d").fetchall()
+    byday = {r["d"]: r["p"] for r in rows}
+    series, total = [], 0
+    d = today_date() - datetime.timedelta(days=days - 1)
+    while d <= today_date():
+        total += byday.get(d.isoformat(), 0)
+        series.append((d, total))
+        d += datetime.timedelta(days=1)
+    return series
+
+
+def xp_chart_svg(series):
+    w, h, pad_l, pad_r, pad_t, pad_b = 640, 170, 46, 14, 14, 26
+    n = len(series)
+    maxv = max((v for _, v in series), default=1) or 1
+
+    def X(i):
+        return pad_l + (w - pad_l - pad_r) * i / max(1, n - 1)
+
+    def Y(v):
+        return pad_t + (h - pad_t - pad_b) * (1 - v / maxv)
+
+    pts = " ".join(f"{X(i):.1f},{Y(v):.1f}" for i, (_, v) in enumerate(series))
+    area = f"{X(0):.1f},{h - pad_b} " + pts + f" {X(n - 1):.1f},{h - pad_b}"
+    labels = ""
+    for i in range(0, n, max(1, n // 6)):
+        labels += (f'<text x="{X(i):.1f}" y="{h - 8}" text-anchor="middle">'
+                   f'{series[i][0].strftime("%b %d")}</text>')
+    labels += (f'<text x="{pad_l}" y="{pad_t - 2}" text-anchor="start">{maxv} XP</text>'
+               f'<text x="{pad_l}" y="{h - pad_b}" text-anchor="start">0</text>')
+    return (f'<svg class="chart-box" viewBox="0 0 {w} {h}" role="img" aria-label="XP over time">'
+            f'<polygon class="area" points="{area}"/>'
+            f'<polyline points="{pts}"/>'
+            f'<circle class="dot" cx="{X(n - 1):.1f}" cy="{Y(series[-1][1]):.1f}" r="4"/>{labels}</svg>')
+
+
+def render_progress():
+    s = get_stats()
+    lv = level_info(s["xp"])
+    cols, first_monday = activity_map()
+    heat_cols = []
+    today = today_date()
+    for ci, col in enumerate(cols):
+        monday = first_monday + datetime.timedelta(days=ci * 7)
+        cells = ""
+        for i, cls in enumerate(col):
+            day = monday + datetime.timedelta(days=i)
+            tip = f' title="{day:%a %b %d}"' if cls != "future" else ""
+            cells += f'<div class="heat-cell {cls}"{tip}></div>'
+        heat_cols.append(f'<div class="heat-col">{cells}</div>')
+    heat = "".join(heat_cols)
+
+    series = xp_trend(30)
+    chart = xp_chart_svg(series)
+    rv = review_stats()
+    challenges = weekly_status()
+    ch_done = sum(1 for c in challenges if c["done"])
+
+    tiles = "".join(
+        f'<div class="col-6 col-md-3"><div class="stat-tile"><strong>{v}</strong><span>{l}</span></div></div>'
+        for v, l in [(s["xp"], "Total XP"), (lv["level"], f"Level · {lv['title']}"),
+                     (s["streak"], "Day streak"), (f"{ch_done}/{len(challenges)}", "Challenges done")])
+
+    body = f"""<h1 class="h4 mb-1">📈 Your progress</h1>
+  <p class="text-secondary">Activity is measured in XP earned per day — sentences, quiz answers, reviews, and challenges all count.</p>
+  <div class="row g-2 mb-4">{tiles}</div>
+
+  <div class="card mb-4"><div class="card-body">
+    <h2 class="h6 mb-1">Last 20 weeks of activity</h2>
+    <div class="heatmap my-3">{heat}</div>
+    <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+      <span class="small text-secondary">{first_monday:%b %d, %Y} → {today:%b %d, %Y}</span>
+      <div class="heat-legend">Less
+        <span class="heat-cell"></span><span class="heat-cell h1"></span><span class="heat-cell h2"></span>
+        <span class="heat-cell h3"></span><span class="heat-cell h4"></span> More</div>
+    </div>
+  </div></div>
+
+  <div class="card mb-4"><div class="card-body">
+    <h2 class="h6 mb-1">XP — last 30 days</h2>
+    <div class="small text-secondary mb-2">Currently at {s['xp']} XP total · {lv['to_next']} to level {lv['level'] + 1}</div>
+    {chart}
+  </div></div>
+
+  <div class="row g-4">
+    <div class="col-md-6"><div class="card h-100"><div class="card-body">
+      <h2 class="h6 mb-2">🔁 Review queue</h2>
+      <p class="mb-2">{rv['due']} due now · {rv['total']} words being tracked</p>
+      <a class="btn btn-sm btn-primary" href="/review">Open review</a>
+    </div></div></div>
+    <div class="col-md-6"><div class="card h-100"><div class="card-body">
+      <h2 class="h6 mb-2">📅 This week's challenges</h2>
+      {"".join(f'<div class="challenge-row{" done" if c["done"] else ""}"><span>{"✅" if c["done"] else c["icon"]}</span>'
+               f'<div class="flex-grow-1"><div class="c-name">{e(c["name"])}</div></div>'
+               f'<span class="c-pct">{c["cur"]}/{c["target"]}</span></div>' for c in challenges)}
+    </div></div></div>
+  </div>"""
+    return layout(body, "Progress", current_path="/progress")
+
+
 def render_edit(row, error="", draft=None):
     text = row["sentence"] if draft is None else draft
     body = f"""<div class="row justify-content-center"><div class="col-lg-8 col-xl-6"><div class="card"><div class="card-body p-4">
@@ -1238,6 +1434,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(render_quiz())
         elif url.path == "/review":
             self.send_body(render_review())
+        elif url.path == "/progress":
+            self.send_body(render_progress())
         elif url.path == "/edit":
             row = self.get_row(query.get("id"))
             self.send_body(render_edit(row)) if row else self.not_found()
