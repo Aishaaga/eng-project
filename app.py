@@ -1051,6 +1051,12 @@ textarea.form-control:focus, input.form-control:focus, select.form-control:focus
 @keyframes lvlup-wiggle { 0%,100%{transform:rotate(-8deg) scale(1)} 50%{transform:rotate(8deg) scale(1.15)} }
 @keyframes lvlup-fall { to { transform:translateY(110vh) rotate(720deg); opacity:.6; } }
 
+/* submit spinner (shown while the AI grades the sentence) */
+.spin { display:inline-block; width:.85em; height:.85em; border:2px solid rgba(255,255,255,.45);
+  border-top-color:#fff; border-radius:50%; animation:rot .8s linear infinite;
+  vertical-align:-.12em; margin-right:.45em; }
+@keyframes rot { to { transform:rotate(360deg); } }
+
 /* review cards */
 .review-card .word-big { font-family:Georgia,serif; font-size:2rem; }
 .review-due-pill { font-size:.7rem; }
@@ -1866,8 +1872,42 @@ def render_login(error=""):
              autocomplete="current-password" required>
       <button class="btn btn-primary w-100 py-2" type="submit">Log in</button>
     </form>
+    <hr>
+    <p class="small text-secondary mb-2">New here?</p>
+    <a class="btn btn-soft w-100" href="/signup">Create an account</a>
   </div></div>
   <p class="text-center small text-secondary mt-3">Each user keeps their own progress, XP and badges.</p>
+</div>
+<script src="{js}"></script></body></html>"""
+
+
+def render_signup(error=""):
+    css = asset("bootstrap.min.css", BOOTSTRAP_CSS_CDN)
+    js = asset("bootstrap.bundle.min.js", BOOTSTRAP_JS_CDN)
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Create account · DailyVocab</title>
+<link rel="stylesheet" href="{css}"><style>{CSS}</style></head>
+<body class="d-flex align-items-center" style="min-height:100vh">
+<div class="container" style="max-width:400px">
+  <div class="card shadow-lg"><div class="card-body p-4 p-md-5 text-center">
+    <div class="mb-2 d-flex justify-content-center">{logo_svg(64)}</div>
+    <h1 class="h3 mb-1 fw-bold">Create account</h1>
+    <p class="text-secondary small mb-4">Start your own vocabulary journey</p>
+    {alert(error) if error else ""}
+    <form method="post" action="/signup">
+      <input class="form-control mb-3" name="name" placeholder="Username" autocomplete="username"
+             maxlength="30" required autofocus>
+      <input class="form-control mb-3" type="password" name="password" placeholder="Password (min {MIN_PASSWORD_LEN} chars)"
+             autocomplete="new-password" minlength="{MIN_PASSWORD_LEN}" required>
+      <input class="form-control mb-4" type="password" name="confirm" placeholder="Confirm password"
+             autocomplete="new-password" required>
+      <button class="btn btn-primary w-100 py-2" type="submit">Create account</button>
+    </form>
+    <hr>
+    <p class="small text-secondary mb-0">Already have an account? <a href="/login">Log in</a></p>
+  </div></div>
 </div>
 <script src="{js}"></script></body></html>"""
 
@@ -1981,6 +2021,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/login":
             self.redirect("/") if self.authed_uid() else self.send_body(render_login())
             return
+        if url.path == "/signup":
+            self.redirect("/") if self.authed_uid() else self.send_body(render_signup())
+            return
         if url.path == "/logout":
             self.logout()
             return
@@ -2045,6 +2088,18 @@ class Handler(BaseHTTPRequestHandler):
                 self.login_redirect(row["id"])
             else:
                 self.send_body(render_login("Incorrect username or password."))
+            return
+        if path == "/signup":
+            name = form.get("name", "")
+            password = form.get("password", "")
+            if password != form.get("confirm", ""):
+                self.send_body(render_signup("Passwords don't match."))
+                return
+            uid, err = create_user(name, password)
+            if err:
+                self.send_body(render_signup(err))
+            else:
+                self.login_redirect(uid)  # sign the new user straight in
             return
         if path == "/logout":
             self.logout()
