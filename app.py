@@ -37,6 +37,7 @@ import random
 import re
 import secrets
 import sqlite3
+import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -510,6 +511,21 @@ def ollama_tags():
         return None
 
 
+def warm_llm():
+    """Pre-load the Ollama model in the background so the first check isn't slow."""
+    if not llm_enabled():
+        return
+    try:
+        payload = {"model": ollama_model(), "prompt": "ok", "stream": False,
+                   "keep_alive": "30m", "options": {"num_predict": 1, "num_ctx": 2048}}
+        req = urllib.request.Request(ollama_base() + "/api/generate",
+                                     data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        urllib.request.urlopen(req, timeout=120).read()
+    except Exception:
+        pass  # Ollama offline — checks will fall back to rule-based linting
+
+
 def llm_review(sentence, word):
     """Ask the local LLM to grade the sentence. Returns a verdict dict, or None if unavailable."""
     if not llm_enabled():
@@ -525,7 +541,8 @@ def llm_review(sentence, word):
         "Reply with JSON only, no other text:\n"
         '{"grammar_ok": true, "context_ok": true, "feedback": "one short friendly sentence, or \'Looks great!\'"}')
     payload = {"model": ollama_model(), "prompt": prompt, "stream": False,
-               "format": "json", "options": {"temperature": 0}}
+               "format": "json", "keep_alive": "30m",
+               "options": {"temperature": 0, "num_predict": 120, "num_ctx": 2048}}
     try:
         req = urllib.request.Request(ollama_base() + "/api/generate",
                                      data=json.dumps(payload).encode("utf-8"),
@@ -2277,5 +2294,6 @@ if __name__ == "__main__":
     assert len(WORD_INDEX) == len(WORDS), "Duplicate word in WORDS"
     init_db()
     award_badges()  # quietly unlock badges for anything you already achieved
+    threading.Thread(target=warm_llm, daemon=True).start()  # preload the AI model
     print(f"DailyVocab running at http://{HOST}:{PORT}  (Ctrl+C to stop)")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
