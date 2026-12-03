@@ -1183,6 +1183,17 @@ document.querySelectorAll('.toast-item').forEach(function (t) {
   t.addEventListener('click', kill);
   setTimeout(kill, 6000);
 });
+
+/* sentence forms: show a spinner while the server (AI) checks the sentence */
+document.querySelectorAll('form[action="/submit"], form[action="/edit"]').forEach(function (f) {
+  f.addEventListener('submit', function () {
+    var b = f.querySelector('button[type="submit"]');
+    if (b && !b.disabled) {
+      b.disabled = true;
+      b.innerHTML = '<span class="spin"></span>Checking your sentence…';
+    }
+  });
+});
 """
 
 
