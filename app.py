@@ -1,5 +1,5 @@
 """
-Word of the Day & Mini-Sentence Builder  (v3)
+DailyVocab — Word of the Day & Sentence Builder  (v6)
 ---------------------------------------------
 Zero Python dependencies: just Python 3 (standard library only).
 The design uses Bootstrap 5, loaded from a CDN (needs an internet connection in your browser).
@@ -241,6 +241,19 @@ def now_str():
 USER_COLORS = ["#6d8dfa", "#34d399", "#f59e0b", "#f472b6", "#38bdf8", "#a78bfa", "#fb7185", "#4ade80"]
 PERSON_SVG = ('<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">'
               '<path d="M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12zm0 1.8c-3.1 0-7.5 1.6-7.5 4.5v1.2h15v-1.2c0-2.9-4.4-4.5-7.5-4.5z"/></svg>')
+
+
+def logo_svg(px=30):
+    """App logo: gradient rounded square with a serif 'D'."""
+    return (f'<svg width="{px}" height="{px}" viewBox="0 0 32 32" aria-hidden="true" '
+            f'style="flex:none">'
+            f'<defs><linearGradient id="dv-g" x1="0" y1="0" x2="1" y2="1">'
+            f'<stop offset="0" stop-color="#6d8dfa"/><stop offset="1" stop-color="#a78bfa"/>'
+            f'</linearGradient></defs>'
+            f'<rect width="32" height="32" rx="9" fill="url(#dv-g)"/>'
+            f'<text x="16" y="22.5" text-anchor="middle" font-family="Georgia,serif" '
+            f'font-weight="bold" font-size="18" fill="#fff">D</text></svg>')
+APP_NAME = "DailyVocab"
 SESSION_DAYS = 30
 MIN_PASSWORD_LEN = 4
 # set per-request by the handler once the session cookie is verified
@@ -970,7 +983,7 @@ CSS = """
 body { background: linear-gradient(180deg,var(--bg1) 0%,var(--bg2) 100%) fixed; min-height:100vh; color:var(--bs-body-color); }
 .app-nav { background:var(--nav-bg); backdrop-filter:blur(8px); border-bottom:1px solid var(--soft); }
 .app-nav .brand { font-weight:700; color:var(--accent-deep); text-decoration:none; letter-spacing:.02em; }
-.app-nav a.link { color:var(--muted); text-decoration:none; font-weight:500; }
+.app-nav a.link { color:var(--muted); text-decoration:none; font-weight:500; position:relative; }
 .app-nav a.link:hover { color:var(--accent-deep); }
 .btn-primary { --bs-btn-bg:var(--accent); --bs-btn-border-color:var(--accent); --bs-btn-color:#fff;
   --bs-btn-hover-bg:var(--accent-deep); --bs-btn-hover-border-color:var(--accent-deep); --bs-btn-hover-color:#fff;
@@ -1055,7 +1068,9 @@ a { transition:color .15s ease; }
 .list-group-item.opt:active { transform:scale(.99); }
 .badge-tile, .stat-tile { transition:transform .18s ease, box-shadow .18s ease; }
 .badge-tile:hover, .stat-tile:hover { transform:translateY(-2px); box-shadow:0 5px 14px rgba(80,100,160,.10); }
-.app-nav .link { transition:color .15s ease; }
+.app-nav a.link.active { color:var(--accent-deep); font-weight:700; }
+.app-nav a.link.active::after { content:""; position:absolute; left:15%; right:15%; bottom:-7px;
+  height:2.5px; border-radius:2px; background:var(--accent); }
 .user-chip { display:inline-flex !important; align-items:center; gap:.45rem; text-decoration:none;
   padding:.15rem .7rem .15rem .15rem; border:1px solid var(--soft); border-radius:2rem;
   background:var(--card); transition:border-color .15s ease, box-shadow .15s ease; }
@@ -1262,9 +1277,10 @@ def side_html(s, lv, back="/"):
   </div></div>"""
 
 
-def layout(body, title="Word of the Day", side=True, current_path="/"):
+def layout(body, title="DailyVocab", side=True, current_path="/"):
     s = get_stats()
     lv = level_info(s["xp"])
+    page_title = APP_NAME if title == APP_NAME else f"{title} · {APP_NAME}"
     with db() as conn:
         me = conn.execute("SELECT name, color FROM users WHERE id = ?", (current_uid(),)).fetchone()
     uname = me["name"] if me else "You"
@@ -1272,6 +1288,15 @@ def layout(body, title="Word of the Day", side=True, current_path="/"):
     user_chip = (f'<a class="user-chip link" href="/account" title="Your account — {e(uname)}">'
                  f'<span class="user-avatar" style="background:{e(ucolor)}">{PERSON_SVG}</span>'
                  f'<span class="user-name">{e(uname)}</span></a>')
+    here = current_path.split("?", 1)[0].rstrip("/") or "/"
+
+    def navlink(href, label):
+        active = " active" if here == href else ""
+        return f'<a class="link{active}" href="{href}">{label}</a>'
+
+    nav_links = "".join(navlink(h, l) for h, l in [
+        ("/", "Today"), ("/words", "Words"), ("/quiz", "Quiz"), ("/review", "Review"),
+        ("/progress", "Progress"), ("/export.csv", "Export")])
     css, js = asset("bootstrap.min.css", BOOTSTRAP_CSS_CDN), asset("bootstrap.bundle.min.js", BOOTSTRAP_JS_CDN)
     main_cls, aside = "col-12", ""
     if side:
@@ -1280,14 +1305,13 @@ def layout(body, title="Word of the Day", side=True, current_path="/"):
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{e(title)}</title>
+<title>{e(page_title)}</title>
 <link rel="stylesheet" href="{css}">
 <style>{CSS}</style></head>
 <body>
 <nav class="app-nav sticky-top py-2"><div class="container-fluid px-3 px-lg-5 d-flex flex-wrap align-items-center gap-3">
-  <a class="brand fs-5 me-auto" href="/">📖 Word of the Day</a>
-  <div class="d-flex flex-wrap gap-3"><a class="link" href="/">Today</a><a class="link" href="/words">Words</a>
-    <a class="link" href="/quiz">Quiz</a><a class="link" href="/review">Review</a><a class="link" href="/progress">Progress</a><a class="link" href="/export.csv">Export</a>{user_chip}</div>
+  <a class="brand fs-5 me-auto d-inline-flex align-items-center gap-2" href="/">{logo_svg(32)}<span>DailyVocab</span></a>
+  <div class="d-flex flex-wrap gap-3">{nav_links}{user_chip}</div>
   <div class="picker" role="group" aria-label="Theme">
     <button type="button" data-theme-set="default" title="Default theme">⚪</button>
     <button type="button" data-theme-set="midnight" title="Midnight theme">🌙</button>
@@ -1457,7 +1481,7 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
       <ul class="list-group list-group-flush">{items}</ul>
     </div></div></div>
   </div>"""
-    return layout(body, f"{word} · Word of the Day", current_path=back)
+    return layout(body, word, current_path=back)
 
 
 def render_words():
@@ -1827,13 +1851,13 @@ def render_login(error=""):
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Log in · Word of the Day</title>
+<title>Log in · DailyVocab</title>
 <link rel="stylesheet" href="{css}"><style>{CSS}</style></head>
 <body class="d-flex align-items-center" style="min-height:100vh">
 <div class="container" style="max-width:400px">
   <div class="card shadow-lg"><div class="card-body p-4 p-md-5 text-center">
-    <div class="display-4 mb-1">📖</div>
-    <h1 class="h4 mb-1">Word of the Day</h1>
+    <div class="mb-2 d-flex justify-content-center">{logo_svg(64)}</div>
+    <h1 class="h3 mb-1 fw-bold">DailyVocab</h1>
     <p class="text-secondary small mb-4">Log in to continue your word practice</p>
     {alert(error) if error else ""}
     <form method="post" action="/login">
@@ -2187,5 +2211,5 @@ if __name__ == "__main__":
     assert len(WORD_INDEX) == len(WORDS), "Duplicate word in WORDS"
     init_db()
     award_badges()  # quietly unlock badges for anything you already achieved
-    print(f"Word of the Day running at http://{HOST}:{PORT}  (Ctrl+C to stop)")
+    print(f"DailyVocab running at http://{HOST}:{PORT}  (Ctrl+C to stop)")
     ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
