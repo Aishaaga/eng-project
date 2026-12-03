@@ -31,10 +31,13 @@ import hmac
 import html
 import http.cookies
 import io
+import json
+import os
 import random
 import re
 import secrets
 import sqlite3
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse
@@ -432,23 +435,128 @@ def contains_word(sentence, word):
     return re.search(word_pattern(word), sentence, re.IGNORECASE) is not None
 
 
+# ------------------------------------------------- sentence checking (LLM + fallback)
+COMMON_VERBS = {
+    "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did", "done",
+    "have", "has", "had", "having", "will", "would", "can", "could", "shall", "should",
+    "may", "might", "must", "ought", "need", "dare",
+    # common lexical verbs
+    "make", "take", "get", "go", "come", "see", "know", "think", "look", "want", "give",
+    "use", "find", "tell", "ask", "work", "seem", "feel", "try", "leave", "call", "keep",
+    "let", "begin", "put", "help", "talk", "turn", "start", "show", "hear", "play", "run",
+    "move", "like", "live", "believe", "hold", "bring", "happen", "write", "sit", "stand",
+    "lose", "pay", "meet", "include", "continue", "set", "learn", "change", "lead", "understand",
+    "watch", "follow", "stop", "create", "speak", "read", "spend", "grow", "open", "walk",
+    "win", "offer", "remember", "love", "consider", "appear", "buy", "wait", "serve", "die",
+    "send", "expect", "build", "stay", "fall", "cut", "reach", "kill", "remain", "suggest",
+    "raise", "pass", "sell", "require", "report", "decide", "pull", "return", "explain",
+    "hope", "develop", "carry", "break", "receive", "agree", "support", "hit", "produce",
+    "eat", "cover", "catch", "draw", "choose", "cause", "point", "listen", "realize", "imagine",
+}
+
+
+def lint_sentence(sentence, word):
+    """Rule-based fallback checks. Returns (errors, warnings)."""
+    errors, warnings = [], []
+    s = sentence.strip()
+    tokens = re.findall(r"[A-Za-z]+(?:'[a-z]+)?", s)
+    if not re.match(r"^[A-Z“\"'(\[]", s):
+        errors.append("Start with a capital letter.")
+    if not re.search(r"[.!?…][\"'”’)\]]*\s*$", s):
+        errors.append("End with a period, question mark or exclamation point.")
+    lowered = [t.lower() for t in tokens]
+    if any(a == b for a, b in zip(lowered, lowered[1:])):
+        errors.append("You have the same word twice in a row.")
+    if tokens and not any(t in COMMON_VERBS for t in lowered):
+        warnings.append("Heads up: no common verb found — is this a complete sentence?")
+    if re.match(rf"^\W*{re.escape(word)}\b[^.!?]*\b(means|is a|is an|is the|refers to|definition)\b",
+                s, re.IGNORECASE):
+        warnings.append("That reads like a definition — try using the word in your own sentence.")
+    return errors, warnings
+
+
+def ollama_base():
+    return (os.environ.get("OLLAMA_URL")
+            or get_setting("llm_url", "http://localhost:11434")).rstrip("/")
+
+
+def ollama_model():
+    return os.environ.get("OLLAMA_MODEL") or get_setting("llm_model", "llama3.2")
+
+
+def llm_enabled():
+    return get_setting("llm_enabled", "1") == "1"
+
+
+def ollama_tags():
+    """Installed Ollama model names, or None if the server isn't reachable."""
+    try:
+        with urllib.request.urlopen(ollama_base() + "/api/tags", timeout=3) as r:
+            return [m["name"] for m in json.loads(r.read()).get("models", [])]
+    except Exception:
+        return None
+
+
+def llm_review(sentence, word):
+    """Ask the local LLM to grade the sentence. Returns a verdict dict, or None if unavailable."""
+    if not llm_enabled():
+        return None
+    entry = WORDS[WORD_INDEX[word]]
+    prompt = (
+        "You are a strict but fair English teacher checking a language learner's sentence.\n"
+        f"The learner was asked to use the word \"{word}\" ({entry[2]}): {entry[3]}\n"
+        f"Their sentence: \"{sentence}\"\n\n"
+        "Judge two things:\n"
+        "1. grammar_ok: is the sentence grammatically correct, spelled reasonably and punctuated properly?\n"
+        f"2. context_ok: is \"{word}\" used with its correct meaning and part of speech in this sentence?\n\n"
+        "Reply with JSON only, no other text:\n"
+        '{"grammar_ok": true, "context_ok": true, "feedback": "one short friendly sentence, or \'Looks great!\'"}')
+    payload = {"model": ollama_model(), "prompt": prompt, "stream": False,
+               "format": "json", "options": {"temperature": 0}}
+    try:
+        req = urllib.request.Request(ollama_base() + "/api/generate",
+                                     data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=90) as r:
+            text = json.loads(r.read()).get("response", "")
+        verdict = json.loads(text)
+        return {"grammar_ok": bool(verdict.get("grammar_ok")),
+                "context_ok": bool(verdict.get("context_ok")),
+                "feedback": str(verdict.get("feedback", "")).strip()[:300]}
+    except Exception:
+        return None  # Ollama offline or bad reply -> caller falls back to rule checks
+
+
 def check_sentence(sentence, word, exclude_id=None):
-    """Returns (ok, message)."""
+    """Returns (ok, error_message, warnings)."""
     minimum = sentence_min_words()
     if len(sentence.split()) < minimum:
-        return False, f"Write a full sentence (at least {minimum} words on {get_difficulty()} difficulty)."
+        return False, f"Write a full sentence (at least {minimum} words on {get_difficulty()} difficulty).", []
     if len(sentence) > MAX_LEN:
-        return False, f"Keep it under {MAX_LEN} characters."
+        return False, f"Keep it under {MAX_LEN} characters.", []
     if not contains_word(sentence, word):
-        return False, f"Your sentence doesn't include the word “{word}”. Try again!"
+        return False, f"Your sentence doesn't include the word “{word}”. Try again!", []
     with db() as conn:
         dup = conn.execute(
             "SELECT 1 FROM sentences WHERE lower(sentence) = lower(?) AND id != ? AND user_id = ?",
             (sentence, exclude_id or -1, current_uid()),
         ).fetchone()
     if dup:
-        return False, "You've already saved that exact sentence. Try a new one!"
-    return True, ""
+        return False, "You've already saved that exact sentence. Try a new one!", []
+
+    verdict = llm_review(sentence, word)
+    if verdict is not None:
+        if not verdict["grammar_ok"]:
+            return False, verdict["feedback"] or "That sentence doesn't look grammatically correct.", []
+        if not verdict["context_ok"]:
+            return False, (verdict["feedback"] or
+                           f"\"{word}\" doesn't seem to be used correctly here.") + " Try a different sentence.", []
+        return True, "", []
+
+    errors, warnings = lint_sentence(sentence, word)
+    if errors:
+        return False, " ".join(errors), []
+    return True, "", warnings
 
 
 def get_stats(uid=None):
@@ -1244,7 +1352,7 @@ def highlight(sentence, word):
     return re.sub(word_pattern(word), lambda m: f"<mark>{m.group(0)}</mark>", e(sentence), flags=re.IGNORECASE)
 
 
-REWARD_KEYS = {"saved", "xp", "lvl", "badges", "goal"}
+REWARD_KEYS = {"saved", "xp", "lvl", "badges", "goal", "warn"}
 
 
 def clean_back(path):
@@ -1259,7 +1367,7 @@ def safe_back(value):
 
 
 # ------------------------------------------------------------------- pages
-def render_main(index, back, banner="", error="", draft="", q="", fav_only=False):
+def render_main(index, back, banner="", error="", draft="", q="", fav_only=False, warn=""):
     word, phon, pos, definition, example = WORDS[index]
     today_index = word_of_the_day_index()
 
@@ -1299,6 +1407,7 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
 
     body = f"""
   {banner}
+  {alert(warn, "info") if warn else ""}
   <div class="card hero border-0 mb-4"><div class="card-body p-4 p-lg-5"><div class="row g-4 align-items-center">
     <div class="col-md-7">
       <div class="text-uppercase small text-secondary fw-semibold mb-2">{label} · {index + 1} of {len(WORDS)}</div>
@@ -1327,7 +1436,7 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
   <div class="row g-4">
     <div class="col-xl-5"><div class="card h-100"><div class="card-body">
       <h2 class="h5">✍️ Use “{e(word)}” in your own sentence</h2>
-      <p class="small text-secondary">+{XP['sentence']} XP per sentence · +{XP['new_word']} for a new word · +{XP['long']} for {LONG_SENTENCE_WORDS}+ words</p>
+      <p class="small text-secondary">+{XP['sentence']} XP per sentence · +{XP['new_word']} for a new word · +{XP['long']} for {LONG_SENTENCE_WORDS}+ words · 🤖 grammar &amp; word-usage checked</p>
       {alert(error)}
       <form method="post" action="/submit">
         <input type="hidden" name="i" value="{index}">
@@ -1656,6 +1765,33 @@ def render_users(message="", kind="success"):
 def render_account(message="", kind="success"):
     me = current_user()
     admin_link = ('<a class="btn btn-soft" href="/users">👥 Manage users</a>' if me["is_admin"] else "")
+    tags = ollama_tags()
+    if tags is None:
+        ai_status = '<span class="text-danger">⚠ Ollama not reachable — using built-in checks</span>'
+        model_list = ""
+    else:
+        ai_status = f'<span class="text-success">✓ Ollama connected · {len(tags)} model(s) installed</span>'
+        model_list = ("<div class='small text-secondary mt-1'>Installed: " +
+                      e(", ".join(tags[:8])) + ("…" if len(tags) > 8 else "") + "</div>")
+    ai_card = f"""<div class="card mt-4"><div class="card-body">
+    <h2 class="h5">🤖 AI sentence checker</h2>
+    <p class="small text-secondary">When Ollama is running, your sentences are graded by a local AI for grammar
+      and correct word usage. Falls back to built-in checks if it's offline.</p>
+    <div class="mb-2">{ai_status}{model_list}</div>
+    <form method="post" action="/account/llm">
+      <div class="form-check mb-2">
+        <input class="form-check-input" type="checkbox" name="enabled" value="1" id="llmen"
+               {"checked" if llm_enabled() else ""}>
+        <label class="form-check-label" for="llmen">Use AI checking</label>
+      </div>
+      <input class="form-control mb-2" name="model" value="{e(ollama_model())}"
+             placeholder="Model name (e.g. llama3.2)" maxlength="60">
+      <input class="form-control mb-3" name="url" value="{e(ollama_base())}"
+             placeholder="Ollama URL" maxlength="120">
+      <button class="btn btn-primary" type="submit">Save AI settings</button>
+    </form>
+    <div class="small text-secondary mt-2">Override with env vars <code>OLLAMA_URL</code> / <code>OLLAMA_MODEL</code>.</div>
+  </div></div>"""
     body = f"""<div class="row justify-content-center"><div class="col-lg-8 col-xl-6">
   <div class="card mb-4"><div class="card-body">
     <div class="d-flex align-items-center gap-3">
@@ -1680,7 +1816,7 @@ def render_account(message="", kind="success"):
       <input type="password" class="form-control mb-3" name="confirm" placeholder="Confirm new password" required>
       <button class="btn btn-primary" type="submit">Update password</button>
     </form>
-  </div></div>
+  </div></div>{ai_card}
 </div></div>"""
     return layout(body, "Account", current_path="/account")
 
@@ -1841,7 +1977,8 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/":
             index = parse_index(query.get("i"))
             self.send_body(render_main(index, back=clean_back(self.path), banner=celebrate_from_query(query),
-                                       q=query.get("q", "").strip(), fav_only=query.get("fav") == "1"))
+                                       q=query.get("q", "").strip(), fav_only=query.get("fav") == "1",
+                                       warn=query.get("warn", "")))
         elif url.path == "/random":
             self.redirect(f"/?i={random.randrange(len(WORDS))}")
         elif url.path == "/words":
@@ -1895,10 +2032,12 @@ class Handler(BaseHTTPRequestHandler):
             index = parse_index(form.get("i"))
             word = WORDS[index][0]
             sentence = " ".join(form.get("sentence", "").split())  # tidy whitespace
-            ok, error = check_sentence(sentence, word)
+            ok, error, warnings = check_sentence(sentence, word)
             if ok:
                 r = reward_sentence(word, sentence)
                 params = {"i": index, "saved": 1, "xp": r["xp"]}
+                if warnings:
+                    params["warn"] = " ".join(warnings)
                 if r["lvl"]:
                     params["lvl"] = r["lvl"]
                 if r["goal"]:
@@ -1932,7 +2071,7 @@ class Handler(BaseHTTPRequestHandler):
             if not row:
                 return self.not_found()
             sentence = " ".join(form.get("sentence", "").split())
-            ok, error = check_sentence(sentence, row["word"], exclude_id=row["id"])
+            ok, error, _ = check_sentence(sentence, row["word"], exclude_id=row["id"])
             if ok:
                 with db() as conn:
                     conn.execute("UPDATE sentences SET sentence = ? WHERE id = ?", (sentence, row["id"]))
@@ -1995,6 +2134,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 set_password(me["id"], new)
                 self.send_body(render_account("Password updated."))
+
+        elif path == "/account/llm":
+            set_setting("llm_enabled", "1" if form.get("enabled") else "0")
+            if form.get("model", "").strip():
+                set_setting("llm_model", form["model"].strip()[:60])
+            if form.get("url", "").strip():
+                set_setting("llm_url", form["url"].strip()[:120])
+            self.redirect("/account")
 
         elif path == "/settings":
             d = form.get("difficulty", "")
