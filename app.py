@@ -23,12 +23,17 @@ Features
 Data is stored in a local SQLite file (sentences.db) next to this script.
 """
 
+import contextvars
 import csv
 import datetime
+import hashlib
+import hmac
 import html
+import http.cookies
 import io
 import random
 import re
+import secrets
 import sqlite3
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -230,8 +235,48 @@ def now_str():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+USER_COLORS = ["#6d8dfa", "#34d399", "#f59e0b", "#f472b6", "#38bdf8", "#a78bfa", "#fb7185", "#4ade80"]
+PERSON_SVG = ('<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">'
+              '<path d="M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12zm0 1.8c-3.1 0-7.5 1.6-7.5 4.5v1.2h15v-1.2c0-2.9-4.4-4.5-7.5-4.5z"/></svg>')
+SESSION_DAYS = 30
+MIN_PASSWORD_LEN = 4
+# set per-request by the handler once the session cookie is verified
+CURRENT_UID = contextvars.ContextVar("current_uid", default=None)
+
+
 def init_db():
     with db() as conn:
+        # v5: multiple users — each has their own sentences, XP, badges, reviews, challenges
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS users (
+                   id INTEGER PRIMARY KEY AUTOINCREMENT,
+                   name TEXT NOT NULL UNIQUE,
+                   color TEXT NOT NULL,
+                   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+               )"""
+        )
+        ucols = [r["name"] for r in conn.execute("PRAGMA table_info(users)")]
+        if "password_hash" not in ucols:
+            conn.execute("ALTER TABLE users ADD COLUMN password_hash TEXT")
+        if "is_admin" not in ucols:
+            conn.execute("ALTER TABLE users ADD COLUMN is_admin INTEGER NOT NULL DEFAULT 0")
+        first = conn.execute("SELECT MIN(id) FROM users").fetchone()[0]
+        conn.execute("UPDATE users SET is_admin = 1 WHERE id = ?", (first,))
+        # accounts created before passwords existed get the default password "password"
+        conn.execute("UPDATE users SET password_hash = ? WHERE password_hash IS NULL",
+                     (hash_password("password"),))
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS sessions (
+                   token TEXT PRIMARY KEY,
+                   user_id INTEGER NOT NULL,
+                   created_at TEXT NOT NULL,
+                   expires_at TEXT NOT NULL
+               )"""
+        )
+        if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+            conn.execute("INSERT INTO users (name, color, password_hash, is_admin) VALUES ('You', ?, ?, 1)",
+                         (USER_COLORS[0], hash_password("password")))
+
         conn.execute(
             """CREATE TABLE IF NOT EXISTS sentences (
                    id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -293,6 +338,56 @@ def init_db():
         )
         conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
 
+        # v5 migrations: every progress table gets a user_id (existing rows -> first user)
+        first_uid = conn.execute("SELECT MIN(id) FROM users").fetchone()[0]
+        for table in ("sentences", "quiz_results", "xp_log", "review_log"):
+            cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
+            if "user_id" not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN user_id INTEGER NOT NULL DEFAULT {first_uid}")
+
+        # tables whose primary key must include user_id get rebuilt
+        def rebuild(table, create_sql, copy_sql):
+            cols = [r["name"] for r in conn.execute(f"PRAGMA table_info({table})")]
+            if "user_id" in cols:
+                return
+            conn.execute(f"ALTER TABLE {table} RENAME TO {table}_old")
+            conn.execute(create_sql)
+            conn.execute(copy_sql)
+            conn.execute(f"DROP TABLE {table}_old")
+
+        rebuild("reviews",
+                """CREATE TABLE reviews (
+                       user_id INTEGER NOT NULL,
+                       word TEXT NOT NULL,
+                       due TEXT NOT NULL,
+                       interval INTEGER NOT NULL DEFAULT 0,
+                       reps INTEGER NOT NULL DEFAULT 0,
+                       lapses INTEGER NOT NULL DEFAULT 0,
+                       flagged INTEGER NOT NULL DEFAULT 0,
+                       updated_at TEXT NOT NULL,
+                       PRIMARY KEY (user_id, word)
+                   )""",
+                f"INSERT INTO reviews (user_id, word, due, interval, reps, lapses, flagged, updated_at) "
+                f"SELECT {first_uid}, word, due, interval, reps, lapses, flagged, updated_at FROM reviews_old")
+        rebuild("badges",
+                """CREATE TABLE badges (
+                       user_id INTEGER NOT NULL,
+                       key TEXT NOT NULL,
+                       earned_at TEXT NOT NULL,
+                       PRIMARY KEY (user_id, key)
+                   )""",
+                f"INSERT INTO badges (user_id, key, earned_at) SELECT {first_uid}, key, earned_at FROM badges_old")
+        rebuild("challenge_done",
+                """CREATE TABLE challenge_done (
+                       user_id INTEGER NOT NULL,
+                       key TEXT NOT NULL,
+                   week TEXT NOT NULL,
+                       earned_at TEXT NOT NULL,
+                       PRIMARY KEY (user_id, key, week)
+                   )""",
+                f"INSERT INTO challenge_done (user_id, key, week, earned_at) "
+                f"SELECT {first_uid}, key, week, earned_at FROM challenge_done_old")
+
         # one-time backfill so existing users keep credit for what they already did
         if conn.execute("SELECT COUNT(*) FROM xp_log").fetchone()[0] == 0:
             seen = set()
@@ -311,14 +406,15 @@ def init_db():
                              (XP["quiz"], r["created_at"]))
 
 
-def add_xp(conn, reason, note=None):
-    conn.execute("INSERT INTO xp_log (points, reason, note, created_at) VALUES (?, ?, ?, ?)",
-                 (XP[reason], reason, note, now_str()))
+def add_xp(conn, reason, note=None, uid=None):
+    conn.execute("INSERT INTO xp_log (user_id, points, reason, note, created_at) VALUES (?, ?, ?, ?, ?)",
+                 (uid or current_uid(), XP[reason], reason, note, now_str()))
 
 
-def total_xp():
+def total_xp(uid=None):
     with db() as conn:
-        return conn.execute("SELECT COALESCE(SUM(points), 0) FROM xp_log").fetchone()[0]
+        return conn.execute("SELECT COALESCE(SUM(points), 0) FROM xp_log WHERE user_id = ?",
+                            (uid or current_uid(),)).fetchone()[0]
 
 
 # ------------------------------------------------------------- the "script"
@@ -347,32 +443,37 @@ def check_sentence(sentence, word, exclude_id=None):
         return False, f"Your sentence doesn't include the word “{word}”. Try again!"
     with db() as conn:
         dup = conn.execute(
-            "SELECT 1 FROM sentences WHERE lower(sentence) = lower(?) AND id != ?",
-            (sentence, exclude_id or -1),
+            "SELECT 1 FROM sentences WHERE lower(sentence) = lower(?) AND id != ? AND user_id = ?",
+            (sentence, exclude_id or -1, current_uid()),
         ).fetchone()
     if dup:
         return False, "You've already saved that exact sentence. Try a new one!"
     return True, ""
 
 
-def get_stats():
+def get_stats(uid=None):
+    uid = uid or current_uid()
     today = datetime.date.today()
     with db() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM sentences").fetchone()[0]
-        words = conn.execute("SELECT COUNT(DISTINCT word) FROM sentences").fetchone()[0]
-        favs = conn.execute("SELECT COUNT(*) FROM sentences WHERE favorite = 1").fetchone()[0]
-        today_n = conn.execute("SELECT COUNT(*) FROM sentences WHERE date(created_at) = ?",
-                               (today.isoformat(),)).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM sentences WHERE user_id = ?", (uid,)).fetchone()[0]
+        words = conn.execute("SELECT COUNT(DISTINCT word) FROM sentences WHERE user_id = ?", (uid,)).fetchone()[0]
+        favs = conn.execute("SELECT COUNT(*) FROM sentences WHERE favorite = 1 AND user_id = ?", (uid,)).fetchone()[0]
+        today_n = conn.execute("SELECT COUNT(*) FROM sentences WHERE date(created_at) = ? AND user_id = ?",
+                               (today.isoformat(), uid)).fetchone()[0]
         longest = conn.execute(
-            "SELECT COALESCE(MAX(LENGTH(sentence) - LENGTH(REPLACE(sentence, ' ', '')) + 1), 0) FROM sentences"
+            "SELECT COALESCE(MAX(LENGTH(sentence) - LENGTH(REPLACE(sentence, ' ', '')) + 1), 0) "
+            "FROM sentences WHERE user_id = ?", (uid,)
         ).fetchone()[0]
         days = {datetime.date.fromisoformat(r[0])
-                for r in conn.execute("SELECT DISTINCT date(created_at) FROM sentences") if r[0]}
-        q_total = conn.execute("SELECT COUNT(*) FROM quiz_results").fetchone()[0]
-        q_right = conn.execute("SELECT COUNT(*) FROM quiz_results WHERE correct = 1").fetchone()[0]
-        xp = conn.execute("SELECT COALESCE(SUM(points), 0) FROM xp_log").fetchone()[0]
-        goals = conn.execute("SELECT COUNT(*) FROM xp_log WHERE reason = 'goal'").fetchone()[0]
-        badges = {r[0] for r in conn.execute("SELECT key FROM badges")}
+                for r in conn.execute("SELECT DISTINCT date(created_at) FROM sentences WHERE user_id = ?",
+                                      (uid,)) if r[0]}
+        q_total = conn.execute("SELECT COUNT(*) FROM quiz_results WHERE user_id = ?", (uid,)).fetchone()[0]
+        q_right = conn.execute("SELECT COUNT(*) FROM quiz_results WHERE correct = 1 AND user_id = ?",
+                               (uid,)).fetchone()[0]
+        xp = conn.execute("SELECT COALESCE(SUM(points), 0) FROM xp_log WHERE user_id = ?", (uid,)).fetchone()[0]
+        goals = conn.execute("SELECT COUNT(*) FROM xp_log WHERE reason = 'goal' AND user_id = ?",
+                             (uid,)).fetchone()[0]
+        badges = {r[0] for r in conn.execute("SELECT key FROM badges WHERE user_id = ?", (uid,))}
 
     # streak = consecutive days with a sentence, ending today (or yesterday, so it isn't lost before you practice)
     day = today
@@ -403,7 +504,8 @@ def award_badges():
     with db() as conn:
         for key, *_ in BADGES:
             if earned[key] and key not in s["badges"]:
-                conn.execute("INSERT OR IGNORE INTO badges (key, earned_at) VALUES (?, ?)", (key, now_str()))
+                conn.execute("INSERT OR IGNORE INTO badges (user_id, key, earned_at) VALUES (?, ?, ?)",
+                             (current_uid(), key, now_str()))
                 new.append(key)
     return new
 
@@ -421,19 +523,22 @@ def reward_sentence(word, sentence):
     xp_before = total_xp()
     today = datetime.date.today().isoformat()
     goal_hit = False
+    uid = current_uid()
     with db() as conn:
-        conn.execute("INSERT INTO sentences (word, sentence, created_at) VALUES (?, ?, ?)",
-                     (word, sentence, now_str()))
-        add_xp(conn, "sentence")
+        conn.execute("INSERT INTO sentences (user_id, word, sentence, created_at) VALUES (?, ?, ?, ?)",
+                     (uid, word, sentence, now_str()))
+        add_xp(conn, "sentence", uid=uid)
         if len(sentence.split()) >= LONG_SENTENCE_WORDS:
-            add_xp(conn, "long")
-        if not conn.execute("SELECT 1 FROM xp_log WHERE reason = 'new_word' AND note = ?", (word,)).fetchone():
-            add_xp(conn, "new_word", note=word)
-        n_today = conn.execute("SELECT COUNT(*) FROM sentences WHERE date(created_at) = ?", (today,)).fetchone()[0]
-        already = conn.execute("SELECT 1 FROM xp_log WHERE reason = 'goal' AND date(created_at) = ?",
-                               (today,)).fetchone()
+            add_xp(conn, "long", uid=uid)
+        if not conn.execute("SELECT 1 FROM xp_log WHERE reason = 'new_word' AND note = ? AND user_id = ?",
+                            (word, uid)).fetchone():
+            add_xp(conn, "new_word", note=word, uid=uid)
+        n_today = conn.execute("SELECT COUNT(*) FROM sentences WHERE date(created_at) = ? AND user_id = ?",
+                               (today, uid)).fetchone()[0]
+        already = conn.execute("SELECT 1 FROM xp_log WHERE reason = 'goal' AND date(created_at) = ? AND user_id = ?",
+                               (today, uid)).fetchone()
         if n_today >= DAILY_GOAL and not already:
-            add_xp(conn, "goal")
+            add_xp(conn, "goal", uid=uid)
             goal_hit = True
     return finish_reward(xp_before, goal_hit)
 
@@ -460,6 +565,119 @@ def set_setting(key, value):
                      "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
 
 
+# ------------------------------------------------------------------- users
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                 bytes.fromhex(salt), 200_000).hex()
+    return f"{salt}${digest}"
+
+
+def verify_password(password, stored):
+    if not stored or "$" not in stored:
+        return False
+    salt, digest = stored.split("$", 1)
+    candidate = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"),
+                                    bytes.fromhex(salt), 200_000).hex()
+    return hmac.compare_digest(candidate, digest)
+
+
+def current_uid():
+    """The logged-in user's id (set per request), falling back to the first user off-request."""
+    uid = CURRENT_UID.get()
+    if uid:
+        return uid
+    with db() as conn:
+        return conn.execute("SELECT MIN(id) FROM users").fetchone()[0]
+
+
+def current_user():
+    with db() as conn:
+        return conn.execute("SELECT * FROM users WHERE id = ?", (current_uid(),)).fetchone()
+
+
+def is_admin(uid=None):
+    with db() as conn:
+        r = conn.execute("SELECT is_admin FROM users WHERE id = ?", (uid or current_uid(),)).fetchone()
+    return bool(r and r["is_admin"])
+
+
+# ---- sessions (cookie-based login)
+def create_session(uid):
+    token = secrets.token_urlsafe(32)
+    now = datetime.datetime.now()
+    with db() as conn:
+        conn.execute("INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                     (token, uid, now_str(),
+                      (now + datetime.timedelta(days=SESSION_DAYS)).strftime("%Y-%m-%d %H:%M:%S")))
+    return token
+
+
+def session_uid(token):
+    if not token:
+        return None
+    with db() as conn:
+        r = conn.execute("SELECT user_id, expires_at FROM sessions WHERE token = ?", (token,)).fetchone()
+    if not r or r["expires_at"] < now_str():
+        return None
+    return r["user_id"]
+
+
+def destroy_session(token):
+    if token:
+        with db() as conn:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
+
+
+def list_users():
+    with db() as conn:
+        rows = conn.execute(
+            """SELECT u.*,
+                      (SELECT COUNT(*) FROM sentences s WHERE s.user_id = u.id) AS sentences,
+                      (SELECT COALESCE(SUM(x.points),0) FROM xp_log x WHERE x.user_id = u.id) AS xp
+               FROM users u ORDER BY u.id""").fetchall()
+    return [{"id": r["id"], "name": r["name"], "color": r["color"], "is_admin": r["is_admin"],
+             "sentences": r["sentences"], "xp": r["xp"], "level": level_for(r["xp"]),
+             "created": r["created_at"]} for r in rows]
+
+
+def create_user(name, password):
+    name = " ".join(name.split())[:30]
+    if not name:
+        return None, "Please enter a name."
+    if len(password) < MIN_PASSWORD_LEN:
+        return None, f"Password must be at least {MIN_PASSWORD_LEN} characters."
+    with db() as conn:
+        if conn.execute("SELECT 1 FROM users WHERE lower(name) = lower(?)", (name,)).fetchone():
+            return None, f"A user named “{name}” already exists."
+        color = USER_COLORS[conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] % len(USER_COLORS)]
+        cur = conn.execute("INSERT INTO users (name, color, password_hash) VALUES (?, ?, ?)",
+                           (name, color, hash_password(password)))
+        return cur.lastrowid, ""
+
+
+def set_password(uid, password):
+    with db() as conn:
+        cur = conn.execute("UPDATE users SET password_hash = ? WHERE id = ?",
+                           (hash_password(password), uid))
+        return cur.rowcount > 0
+
+
+def delete_user(uid):
+    """Delete a user and all their progress. Can't delete yourself or the last user."""
+    if uid == current_uid():
+        return "You can't delete the account you're logged in to."
+    with db() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        if total <= 1:
+            return "You can't delete your only user."
+        for table in ("sentences", "quiz_results", "xp_log", "review_log",
+                      "reviews", "badges", "challenge_done", "sessions"):
+            conn.execute(f"DELETE FROM {table} WHERE user_id = ?", (uid,))
+        conn.execute("DELETE FROM users WHERE id = ?", (uid,))
+        return ""
+
+
 def get_difficulty():
     d = get_setting("difficulty", DEFAULT_DIFFICULTY)
     return d if d in DIFFICULTIES else DEFAULT_DIFFICULTY
@@ -476,9 +694,10 @@ def today_date():
 
 def record_review_result(word, knew_it):
     """SM-2-lite: 'know it' doubles the interval (min 1 day); 'again' resets to tomorrow."""
+    uid = current_uid()
     today = today_date()
     with db() as conn:
-        row = conn.execute("SELECT * FROM reviews WHERE word = ?", (word,)).fetchone()
+        row = conn.execute("SELECT * FROM reviews WHERE user_id = ? AND word = ?", (uid, word)).fetchone()
         if knew_it:
             interval = max(1, (row["interval"] or 0) * 2) if row else 1
             reps = (row["reps"] or 0) + 1 if row else 1
@@ -490,39 +709,43 @@ def record_review_result(word, knew_it):
             lapses = (row["lapses"] or 0) + 1 if row else 1
             due = today + datetime.timedelta(days=1)
         conn.execute(
-            """INSERT INTO reviews (word, due, interval, reps, lapses, flagged, updated_at)
-               VALUES (?, ?, ?, ?, ?, 1, ?)
-               ON CONFLICT(word) DO UPDATE SET due=excluded.due, interval=excluded.interval,
+            """INSERT INTO reviews (user_id, word, due, interval, reps, lapses, flagged, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+               ON CONFLICT(user_id, word) DO UPDATE SET due=excluded.due, interval=excluded.interval,
                    reps=excluded.reps, lapses=excluded.lapses, updated_at=excluded.updated_at""",
-            (word, due.isoformat(), interval, reps, lapses, now_str()))
-        conn.execute("INSERT INTO review_log (word, result, created_at) VALUES (?, ?, ?)",
-                     (word, "know" if knew_it else "again", now_str()))
+            (uid, word, due.isoformat(), interval, reps, lapses, now_str()))
+        conn.execute("INSERT INTO review_log (user_id, word, result, created_at) VALUES (?, ?, ?, ?)",
+                     (uid, word, "know" if knew_it else "again", now_str()))
 
 
 def flag_for_review(word):
+    uid = current_uid()
     today = today_date().isoformat()
     with db() as conn:
         conn.execute(
-            """INSERT INTO reviews (word, due, interval, reps, lapses, flagged, updated_at)
-               VALUES (?, ?, 0, 0, 0, 1, ?)
-               ON CONFLICT(word) DO UPDATE SET flagged=1,
+            """INSERT INTO reviews (user_id, word, due, interval, reps, lapses, flagged, updated_at)
+               VALUES (?, ?, ?, 0, 0, 0, 1, ?)
+               ON CONFLICT(user_id, word) DO UPDATE SET flagged=1,
                    due=CASE WHEN due > ? THEN due ELSE ? END, updated_at=excluded.updated_at""",
-            (word, today, now_str(), today, today))
+            (uid, word, today, now_str(), today, today))
 
 
 def review_queue():
     """Words due for review, most overdue first, then most-lapsed."""
+    uid = current_uid()
     today = today_date().isoformat()
     with db() as conn:
         return conn.execute(
-            "SELECT * FROM reviews WHERE due <= ? ORDER BY due, lapses DESC", (today,)).fetchall()
+            "SELECT * FROM reviews WHERE user_id = ? AND due <= ? ORDER BY due, lapses DESC",
+            (uid, today)).fetchall()
 
 
 def review_stats():
+    uid = current_uid()
     with db() as conn:
-        total = conn.execute("SELECT COUNT(*) FROM reviews").fetchone()[0]
-        due = conn.execute("SELECT COUNT(*) FROM reviews WHERE due <= ?",
-                           (today_date().isoformat(),)).fetchone()[0]
+        total = conn.execute("SELECT COUNT(*) FROM reviews WHERE user_id = ?", (uid,)).fetchone()[0]
+        due = conn.execute("SELECT COUNT(*) FROM reviews WHERE user_id = ? AND due <= ?",
+                           (uid, today_date().isoformat())).fetchone()[0]
     return {"total": total, "due": due}
 
 
@@ -550,19 +773,20 @@ CHALLENGES = [
 ]
 
 
-def weekly_progress():
+def weekly_progress(uid=None):
+    uid = uid or current_uid()
     start = week_start()
     with db() as conn:
-        ws = conn.execute("SELECT COUNT(*) FROM sentences WHERE created_at >= ?",
-                          (start,)).fetchone()[0]
-        wq = conn.execute("SELECT COUNT(*) FROM quiz_results WHERE correct = 1 AND created_at >= ?",
-                          (start,)).fetchone()[0]
-        wnw = conn.execute("SELECT COUNT(DISTINCT note) FROM xp_log "
-                           "WHERE reason = 'new_word' AND created_at >= ?", (start,)).fetchone()[0]
-        wrc = conn.execute("SELECT COUNT(*) FROM review_log WHERE result = 'know' AND created_at >= ?",
-                           (start,)).fetchone()[0]
-        done = {r["key"] for r in conn.execute("SELECT key FROM challenge_done WHERE week = ?",
-                                               (week_key(),))}
+        ws = conn.execute("SELECT COUNT(*) FROM sentences WHERE user_id = ? AND created_at >= ?",
+                          (uid, start)).fetchone()[0]
+        wq = conn.execute("SELECT COUNT(*) FROM quiz_results WHERE user_id = ? AND correct = 1 "
+                          "AND created_at >= ?", (uid, start)).fetchone()[0]
+        wnw = conn.execute("SELECT COUNT(DISTINCT note) FROM xp_log WHERE user_id = ? "
+                           "AND reason = 'new_word' AND created_at >= ?", (uid, start)).fetchone()[0]
+        wrc = conn.execute("SELECT COUNT(*) FROM review_log WHERE user_id = ? AND result = 'know' "
+                           "AND created_at >= ?", (uid, start)).fetchone()[0]
+        done = {r["key"] for r in conn.execute("SELECT key FROM challenge_done WHERE user_id = ? AND week = ?",
+                                               (uid, week_key()))}
     return {"week_sentences": ws, "week_quiz_right": wq, "week_new_words": wnw,
             "week_reviews_cleared": wrc, "done": done}
 
@@ -576,8 +800,8 @@ def award_weekly():
         for key, icon, name, desc, target, metric in CHALLENGES:
             if key in prog["done"] or metric(stats) < target:
                 continue
-            conn.execute("INSERT OR IGNORE INTO challenge_done (key, week, earned_at) VALUES (?, ?, ?)",
-                         (key, week_key(), now_str()))
+            conn.execute("INSERT OR IGNORE INTO challenge_done (user_id, key, week, earned_at) VALUES (?, ?, ?, ?)",
+                         (current_uid(), key, week_key(), now_str()))
             add_xp(conn, "challenge", note=name)
             new.append(key)
     return new
@@ -724,6 +948,16 @@ a { transition:color .15s ease; }
 .badge-tile, .stat-tile { transition:transform .18s ease, box-shadow .18s ease; }
 .badge-tile:hover, .stat-tile:hover { transform:translateY(-2px); box-shadow:0 5px 14px rgba(80,100,160,.10); }
 .app-nav .link { transition:color .15s ease; }
+.user-chip { display:inline-flex !important; align-items:center; gap:.45rem; text-decoration:none;
+  padding:.15rem .7rem .15rem .15rem; border:1px solid var(--soft); border-radius:2rem;
+  background:var(--card); transition:border-color .15s ease, box-shadow .15s ease; }
+.user-chip:hover { border-color:var(--accent); box-shadow:0 2px 8px rgba(80,100,160,.15); color:var(--accent-deep) !important; }
+.user-avatar { width:1.7rem; height:1.7rem; border-radius:50%; color:#fff; font-weight:700; font-size:.8rem;
+  display:inline-flex; align-items:center; justify-content:center; flex:none;
+  box-shadow:inset 0 -2px 4px rgba(0,0,0,.15); }
+.user-avatar svg { width:62%; height:62%; }
+.user-name { font-weight:600; font-size:.85rem; color:var(--ink); max-width:8rem;
+  overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 aside { align-self:flex-start; }
 @media (min-width:992px) { aside { position:sticky; top:92px; } }
 ::selection { background:color-mix(in srgb, var(--accent) 30%, transparent); }
@@ -923,6 +1157,13 @@ def side_html(s, lv, back="/"):
 def layout(body, title="Word of the Day", side=True, current_path="/"):
     s = get_stats()
     lv = level_info(s["xp"])
+    with db() as conn:
+        me = conn.execute("SELECT name, color FROM users WHERE id = ?", (current_uid(),)).fetchone()
+    uname = me["name"] if me else "You"
+    ucolor = me["color"] if me else USER_COLORS[0]
+    user_chip = (f'<a class="user-chip link" href="/account" title="Your account — {e(uname)}">'
+                 f'<span class="user-avatar" style="background:{e(ucolor)}">{PERSON_SVG}</span>'
+                 f'<span class="user-name">{e(uname)}</span></a>')
     css, js = asset("bootstrap.min.css", BOOTSTRAP_CSS_CDN), asset("bootstrap.bundle.min.js", BOOTSTRAP_JS_CDN)
     main_cls, aside = "col-12", ""
     if side:
@@ -938,7 +1179,7 @@ def layout(body, title="Word of the Day", side=True, current_path="/"):
 <nav class="app-nav sticky-top py-2"><div class="container-fluid px-3 px-lg-5 d-flex flex-wrap align-items-center gap-3">
   <a class="brand fs-5 me-auto" href="/">📖 Word of the Day</a>
   <div class="d-flex flex-wrap gap-3"><a class="link" href="/">Today</a><a class="link" href="/words">Words</a>
-    <a class="link" href="/quiz">Quiz</a><a class="link" href="/review">Review</a><a class="link" href="/progress">Progress</a><a class="link" href="/export.csv">Export</a></div>
+    <a class="link" href="/quiz">Quiz</a><a class="link" href="/review">Review</a><a class="link" href="/progress">Progress</a><a class="link" href="/export.csv">Export</a>{user_chip}</div>
   <div class="picker" role="group" aria-label="Theme">
     <button type="button" data-theme-set="default" title="Default theme">⚪</button>
     <button type="button" data-theme-set="midnight" title="Midnight theme">🌙</button>
@@ -1022,7 +1263,7 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
     word, phon, pos, definition, example = WORDS[index]
     today_index = word_of_the_day_index()
 
-    sql, params = "SELECT * FROM sentences WHERE 1=1", []
+    sql, params = "SELECT * FROM sentences WHERE user_id = ?", [current_uid()]
     if q:
         sql += " AND (word LIKE ? OR sentence LIKE ?)"
         params += [f"%{q}%", f"%{q}%"]
@@ -1112,7 +1353,8 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
 
 def render_words():
     with db() as conn:
-        counts = {r["word"]: r["n"] for r in conn.execute("SELECT word, COUNT(*) n FROM sentences GROUP BY word")}
+        counts = {r["word"]: r["n"] for r in conn.execute(
+            "SELECT word, COUNT(*) n FROM sentences WHERE user_id = ? GROUP BY word", (current_uid(),))}
     today_index = word_of_the_day_index()
     rows = ""
     for i, (word, phon, pos, definition, _) in enumerate(WORDS):
@@ -1237,8 +1479,8 @@ def activity_map(weeks=20):
     today = today_date()
     start = today - datetime.timedelta(days=weeks * 7 - 1)
     with db() as conn:
-        rows = conn.execute("SELECT date(created_at) d, SUM(points) p FROM xp_log "
-                            "WHERE created_at >= ? GROUP BY d", (start.isoformat(),)).fetchall()
+        rows = conn.execute("SELECT date(created_at) d, SUM(points) p FROM xp_log WHERE user_id = ? "
+                            "AND created_at >= ? GROUP BY d", (current_uid(), start.isoformat())).fetchall()
     pts = {r["d"]: r["p"] for r in rows}
     maxp = max(pts.values(), default=1)
     cols = []
@@ -1262,7 +1504,8 @@ def activity_map(weeks=20):
 def xp_trend(days=30):
     """Cumulative XP for each of the last `days` days, ending today."""
     with db() as conn:
-        rows = conn.execute("SELECT date(created_at) d, SUM(points) p FROM xp_log GROUP BY d").fetchall()
+        rows = conn.execute("SELECT date(created_at) d, SUM(points) p FROM xp_log WHERE user_id = ? "
+                            "GROUP BY d", (current_uid(),)).fetchall()
     byday = {r["d"]: r["p"] for r in rows}
     series, total = [], 0
     d = today_date() - datetime.timedelta(days=days - 1)
@@ -1362,6 +1605,113 @@ def render_progress():
     return layout(body, "Progress", current_path="/progress")
 
 
+def render_users(message="", kind="success"):
+    users = list_users()
+    rows = ""
+    for u in users:
+        badge = ' <span class="badge rounded-pill bg-primary-subtle text-primary-emphasis">admin</span>' if u["is_admin"] else ""
+        delete = "" if len(users) <= 1 or u["id"] == current_uid() else (
+            f'<form method="post" action="/users/delete" class="d-inline" '
+            f'onsubmit="return confirm(\'Delete {e(u["name"])} and ALL their progress? This cannot be undone.\')">'
+            f'<input type="hidden" name="id" value="{u["id"]}">'
+            f'<button class="btn btn-sm btn-soft text-danger" type="submit">Delete</button></form>')
+        rows += f"""<tr>
+          <td><span class="d-inline-flex align-items-center gap-2">
+            <span class="user-avatar" style="background:{e(u['color'])}">{PERSON_SVG}</span>
+            <b>{e(u['name'])}</b>{badge}</span></td>
+          <td class="text-center">{u['level']}</td>
+          <td class="text-center">{u['xp']}</td>
+          <td class="text-center">{u['sentences']}</td>
+          <td><form method="post" action="/users/reset" class="d-flex gap-1">
+            <input type="hidden" name="id" value="{u['id']}">
+            <input class="form-control form-control-sm" style="max-width:130px" type="password"
+                   name="password" placeholder="New password" minlength="{MIN_PASSWORD_LEN}" required>
+            <button class="btn btn-sm btn-soft" type="submit">Reset</button></form></td>
+          <td class="text-end text-nowrap">{delete}</td></tr>"""
+
+    body = f"""<h1 class="h4 mb-1">👥 Manage users</h1>
+  <p class="text-secondary">Only you can see this page. Each user logs in with their own name and password
+     and sees only their own progress.</p>
+  {alert(message, kind) if message else ""}
+  <div class="card mb-4"><div class="card-body">
+    <div class="table-responsive"><table class="table align-middle mb-0">
+      <thead><tr><th>User</th><th class="text-center">Level</th><th class="text-center">XP</th>
+        <th class="text-center">Sentences</th><th>Reset password</th><th class="text-end"></th></tr></thead>
+      <tbody>{rows}</tbody></table></div>
+  </div></div>
+  <div class="card"><div class="card-body">
+    <h2 class="h6 mb-2">Add a user</h2>
+    <form method="post" action="/users/create" class="d-flex flex-wrap gap-2">
+      <input class="form-control" style="max-width:220px" name="name" maxlength="30"
+             placeholder="Name (e.g. Sam, Mum, Alex)" required>
+      <input class="form-control" style="max-width:220px" type="password" name="password"
+             placeholder="Password (min {MIN_PASSWORD_LEN} chars)" minlength="{MIN_PASSWORD_LEN}" required>
+      <button class="btn btn-primary" type="submit">Create</button>
+    </form>
+    <div class="small text-secondary mt-2">New users start fresh at level 1 with 0 XP.</div>
+  </div></div>"""
+    return layout(body, "Manage users", current_path="/users")
+
+
+def render_account(message="", kind="success"):
+    me = current_user()
+    admin_link = ('<a class="btn btn-soft" href="/users">👥 Manage users</a>' if me["is_admin"] else "")
+    body = f"""<div class="row justify-content-center"><div class="col-lg-8 col-xl-6">
+  <div class="card mb-4"><div class="card-body">
+    <div class="d-flex align-items-center gap-3">
+      <span class="user-avatar" style="background:{e(me['color'])};width:3rem;height:3rem">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true">
+        <path d="M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12zm0 1.8c-3.1 0-7.5 1.6-7.5 4.5v1.2h15v-1.2c0-2.9-4.4-4.5-7.5-4.5z"/></svg></span>
+      <div><div class="fw-semibold fs-5">{e(me['name'])}</div>
+        <div class="small text-secondary">Level {level_for(total_xp())} · member since {e(me['created_at'][:10])}</div></div>
+    </div>
+    <hr>
+    <div class="d-flex flex-wrap gap-2">{admin_link}
+      <form method="post" action="/logout"><button class="btn btn-outline-danger" type="submit">Log out</button></form>
+    </div>
+  </div></div>
+  <div class="card"><div class="card-body">
+    <h2 class="h5">Change password</h2>
+    {alert(message, kind) if message else ""}
+    <form method="post" action="/account/password">
+      <input type="password" class="form-control mb-2" name="old" placeholder="Current password" required>
+      <input type="password" class="form-control mb-2" name="new" placeholder="New password (min {MIN_PASSWORD_LEN} chars)"
+             minlength="{MIN_PASSWORD_LEN}" required>
+      <input type="password" class="form-control mb-3" name="confirm" placeholder="Confirm new password" required>
+      <button class="btn btn-primary" type="submit">Update password</button>
+    </form>
+  </div></div>
+</div></div>"""
+    return layout(body, "Account", current_path="/account")
+
+
+def render_login(error=""):
+    css = asset("bootstrap.min.css", BOOTSTRAP_CSS_CDN)
+    js = asset("bootstrap.bundle.min.js", BOOTSTRAP_JS_CDN)
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Log in · Word of the Day</title>
+<link rel="stylesheet" href="{css}"><style>{CSS}</style></head>
+<body class="d-flex align-items-center" style="min-height:100vh">
+<div class="container" style="max-width:400px">
+  <div class="card shadow-lg"><div class="card-body p-4 p-md-5 text-center">
+    <div class="display-4 mb-1">📖</div>
+    <h1 class="h4 mb-1">Word of the Day</h1>
+    <p class="text-secondary small mb-4">Log in to continue your word practice</p>
+    {alert(error) if error else ""}
+    <form method="post" action="/login">
+      <input class="form-control mb-3" name="name" placeholder="Username" autocomplete="username" required autofocus>
+      <input class="form-control mb-4" type="password" name="password" placeholder="Password"
+             autocomplete="current-password" required>
+      <button class="btn btn-primary w-100 py-2" type="submit">Log in</button>
+    </form>
+  </div></div>
+  <p class="text-center small text-secondary mt-3">Each user keeps their own progress, XP and badges.</p>
+</div>
+<script src="{js}"></script></body></html>"""
+
+
 def render_edit(row, error="", draft=None):
     text = row["sentence"] if draft is None else draft
     body = f"""<div class="row justify-content-center"><div class="col-lg-8 col-xl-6"><div class="card"><div class="card-body p-4">
@@ -1408,21 +1758,87 @@ class Handler(BaseHTTPRequestHandler):
         return {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode("utf-8")).items()}
 
     def not_found(self):
+        if not self.authed_uid():
+            self.send_body("<h1>404 Not Found</h1>", 404, "text/plain; charset=utf-8")
+            return
         self.send_body(layout("<div class='card'><div class='card-body'><h1 class='h4'>Page not found</h1>"
                               "<a href='/'>Back home</a></div></div>", side=False), 404)
 
     def get_row(self, raw_id):
         try:
             with db() as conn:
-                return conn.execute("SELECT * FROM sentences WHERE id = ?", (int(raw_id),)).fetchone()
+                return conn.execute("SELECT * FROM sentences WHERE id = ? AND user_id = ?",
+                                    (int(raw_id), current_uid())).fetchone()
         except (TypeError, ValueError):
             return None
+
+    # ---- auth
+    def session_token(self):
+        try:
+            jar = http.cookies.SimpleCookie(self.headers.get("Cookie", ""))
+            return jar["wotd_session"].value if "wotd_session" in jar else None
+        except http.cookies.CookieError:
+            return None
+
+    def authed_uid(self):
+        return session_uid(self.session_token())
+
+    def require_auth(self):
+        uid = self.authed_uid()
+        if not uid:
+            self.redirect("/login")
+            return False
+        CURRENT_UID.set(uid)
+        return True
+
+    def require_admin(self):
+        if not self.require_auth():
+            return False
+        if not is_admin():
+            self.not_found()
+            return False
+        return True
+
+    def login_redirect(self, uid):
+        token = create_session(uid)
+        self.send_response(303)
+        self.send_header("Location", "/")
+        self.send_header("Set-Cookie",
+                         f"wotd_session={token}; Path=/; HttpOnly; SameSite=Lax; Max-Age={SESSION_DAYS * 86400}")
+        self.end_headers()
+
+    def logout(self):
+        destroy_session(self.session_token())
+        self.send_response(303)
+        self.send_header("Location", "/login")
+        self.send_header("Set-Cookie", "wotd_session=; Path=/; HttpOnly; Max-Age=0")
+        self.end_headers()
 
     # ---- GET
     def do_GET(self):
         url = urlparse(self.path)
         query = {k: v[0] for k, v in parse_qs(url.query).items()}
-        if url.path == "/":
+        if url.path == "/login":
+            self.redirect("/") if self.authed_uid() else self.send_body(render_login())
+            return
+        if url.path == "/logout":
+            self.logout()
+            return
+        if url.path.startswith("/static/"):
+            name = url.path[8:]
+            if name in STATIC_FILES and (STATIC_DIR / name).is_file():
+                self.send_body((STATIC_DIR / name).read_bytes(), ctype=STATIC_FILES[name],
+                               extra={"Cache-Control": "max-age=86400"})
+                return
+            self.not_found()
+            return
+        if not self.require_auth():
+            return
+        if url.path == "/account":
+            self.send_body(render_account())
+        elif url.path == "/users":
+            self.send_body(render_users()) if is_admin() else self.not_found()
+        elif url.path == "/":
             index = parse_index(query.get("i"))
             self.send_body(render_main(index, back=clean_back(self.path), banner=celebrate_from_query(query),
                                        q=query.get("q", "").strip(), fav_only=query.get("fav") == "1"))
@@ -1439,13 +1855,10 @@ class Handler(BaseHTTPRequestHandler):
         elif url.path == "/edit":
             row = self.get_row(query.get("id"))
             self.send_body(render_edit(row)) if row else self.not_found()
-        elif url.path.startswith("/static/") and url.path[8:] in STATIC_FILES and (STATIC_DIR / url.path[8:]).is_file():
-            name = url.path[8:]
-            self.send_body((STATIC_DIR / name).read_bytes(), ctype=STATIC_FILES[name],
-                           extra={"Cache-Control": "max-age=86400"})
         elif url.path == "/export.csv":
             with db() as conn:
-                rows = conn.execute("SELECT word, sentence, favorite, created_at FROM sentences ORDER BY id").fetchall()
+                rows = conn.execute("SELECT word, sentence, favorite, created_at FROM sentences "
+                                    "WHERE user_id = ? ORDER BY id", (current_uid(),)).fetchall()
             out = io.StringIO()
             writer = csv.writer(out)
             writer.writerow(["word", "sentence", "favorite", "created_at"])
@@ -1460,6 +1873,23 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         form = self.read_form()
         path = self.path
+
+        if path == "/login":
+            name = form.get("name", "").strip()
+            password = form.get("password", "")
+            with db() as conn:
+                row = conn.execute("SELECT * FROM users WHERE lower(name) = lower(?)",
+                                   (name,)).fetchone() if name else None
+            if row and verify_password(password, row["password_hash"]):
+                self.login_redirect(row["id"])
+            else:
+                self.send_body(render_login("Incorrect username or password."))
+            return
+        if path == "/logout":
+            self.logout()
+            return
+        if not self.require_auth():
+            return
 
         if path == "/submit":
             index = parse_index(form.get("i"))
@@ -1522,6 +1952,50 @@ class Handler(BaseHTTPRequestHandler):
                 record_review_result(word, result == "know")
             self.redirect("/review")
 
+        elif path == "/users/create":
+            if not is_admin():
+                return self.not_found()
+            uid, err = create_user(form.get("name", ""), form.get("password", ""))
+            self.send_body(render_users(err, "danger") if err
+                           else render_users(f"User “{form.get('name', '').strip()}” created."))
+
+        elif path == "/users/reset":
+            if not is_admin():
+                return self.not_found()
+            try:
+                target = int(form.get("id", "0"))
+            except (TypeError, ValueError):
+                target = 0
+            pw = form.get("password", "")
+            if len(pw) < MIN_PASSWORD_LEN:
+                self.send_body(render_users(f"Password must be at least {MIN_PASSWORD_LEN} characters.", "danger"))
+            elif not set_password(target, pw):
+                self.not_found()
+            else:
+                self.send_body(render_users("Password updated."))
+
+        elif path == "/users/delete":
+            if not is_admin():
+                return self.not_found()
+            try:
+                err = delete_user(int(form.get("id", "0")))
+            except (TypeError, ValueError):
+                err = "Invalid user."
+            self.send_body(render_users(err, "danger") if err else render_users("User deleted."))
+
+        elif path == "/account/password":
+            me = current_user()
+            old, new, confirm = form.get("old", ""), form.get("new", ""), form.get("confirm", "")
+            if not verify_password(old, me["password_hash"]):
+                self.send_body(render_account("Current password is incorrect.", "danger"))
+            elif new != confirm:
+                self.send_body(render_account("New passwords don't match.", "danger"))
+            elif len(new) < MIN_PASSWORD_LEN:
+                self.send_body(render_account(f"Password must be at least {MIN_PASSWORD_LEN} characters.", "danger"))
+            else:
+                set_password(me["id"], new)
+                self.send_body(render_account("Password updated."))
+
         elif path == "/settings":
             d = form.get("difficulty", "")
             if d in DIFFICULTIES:
@@ -1537,12 +2011,12 @@ class Handler(BaseHTTPRequestHandler):
             quiz_word = WORDS[idx][0]
             xp_before = total_xp()
             with db() as conn:
-                conn.execute("INSERT INTO quiz_results (word, correct, created_at) VALUES (?, ?, ?)",
-                             (quiz_word, int(correct), now_str()))
+                conn.execute("INSERT INTO quiz_results (user_id, word, correct, created_at) VALUES (?, ?, ?, ?)",
+                             (current_uid(), quiz_word, int(correct), now_str()))
                 if correct:
                     add_xp(conn, "quiz", note=quiz_word)
-                    has_review = conn.execute("SELECT 1 FROM reviews WHERE word = ?",
-                                              (quiz_word,)).fetchone() is not None
+                    has_review = conn.execute("SELECT 1 FROM reviews WHERE user_id = ? AND word = ?",
+                                              (current_uid(), quiz_word)).fetchone() is not None
                 else:
                     has_review = True  # a wrong answer always puts the word in review
             # feed the spaced-repetition queue: a wrong answer always lapses the word;
