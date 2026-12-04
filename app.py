@@ -240,6 +240,40 @@ def now_str():
     return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def build_word_index(uid=None):
+    """Return merged WORD_INDEX (hardcoded WORDS + user's custom_words)."""
+    uid = uid or current_uid()
+    merged = dict(WORD_INDEX)  # start with hardcoded
+    with db() as conn:
+        for cw in conn.execute("SELECT word FROM custom_words WHERE user_id = ?", (uid,)):
+            # assign custom words indices after the hardcoded ones
+            merged[cw["word"]] = len(WORDS) + len(merged) - len(WORD_INDEX)
+    return merged
+
+
+def get_word_entry(word, uid=None):
+    """Get word entry tuple (word, phonetic, pos, definition, example) for current user."""
+    uid = uid or current_uid()
+    idx = CURRENT_WORD_INDEX.get()
+    if word in idx:
+        if word in WORD_INDEX:
+            return WORDS[WORD_INDEX[word]]
+        # custom word
+        with db() as conn:
+            cw = conn.execute(
+                "SELECT word, phonetic, pos, definition, example FROM custom_words WHERE user_id = ? AND word = ?",
+                (uid, word)
+            ).fetchone()
+            if cw:
+                return (cw["word"], cw["phonetic"], cw["pos"], cw["definition"], cw["example"])
+    return None
+
+
+def word_index():
+    """Get the current merged word index."""
+    return CURRENT_WORD_INDEX.get() or WORD_INDEX
+
+
 USER_COLORS = ["#6d8dfa", "#34d399", "#f59e0b", "#f472b6", "#38bdf8", "#a78bfa", "#fb7185", "#4ade80"]
 PERSON_SVG = ('<svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor" aria-hidden="true">'
               '<path d="M12 12a4.5 4.5 0 1 0-4.5-4.5A4.5 4.5 0 0 0 12 12zm0 1.8c-3.1 0-7.5 1.6-7.5 4.5v1.2h15v-1.2c0-2.9-4.4-4.5-7.5-4.5z"/></svg>')
@@ -260,6 +294,8 @@ SESSION_DAYS = 30
 MIN_PASSWORD_LEN = 4
 # set per-request by the handler once the session cookie is verified
 CURRENT_UID = contextvars.ContextVar("current_uid", default=None)
+# merged word index (hardcoded WORDS + user's custom_words)
+CURRENT_WORD_INDEX = contextvars.ContextVar("current_word_index", default=WORD_INDEX)
 
 
 def init_db():
@@ -355,6 +391,20 @@ def init_db():
                )"""
         )
         conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+        # v6: custom words per user (AI-validated with corrections)
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS custom_words (
+                   user_id INTEGER NOT NULL,
+                   word TEXT NOT NULL,
+                   phonetic TEXT NOT NULL,
+                   pos TEXT NOT NULL,
+                   definition TEXT NOT NULL,
+                   example TEXT NOT NULL,
+                   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                   PRIMARY KEY (user_id, word)
+               )"""
+        )
 
         # v5 migrations: every progress table gets a user_id (existing rows -> first user)
         first_uid = conn.execute("SELECT MIN(id) FROM users").fetchone()[0]
@@ -557,6 +607,51 @@ def _norm_sentence(s):
     return " ".join(s.strip().lower().split()).rstrip(".!?")
 
 
+def llm_validate_word(word):
+    """Ask LLM to validate a word and generate its metadata. Returns (valid, entry, correction)."""
+    if not llm_enabled():
+        return False, None, None
+    prompt = (
+        f"The user wants to learn the word \"{word}\". Is this a valid English word? "
+        "Reply with JSON only:\n"
+        '{"valid": true/false, "phonetic": "/.../", "pos": "noun/verb/adjective/etc", '
+        '"definition": "concise definition", "example": "one short example sentence", '
+        '"correction": "suggested spelling if invalid, or null"}')
+    payload = {"model": ollama_model(), "prompt": prompt, "stream": False,
+               "format": "json", "keep_alive": "30m",
+               "options": {"temperature": 0, "num_predict": 120, "num_ctx": 2048}}
+    try:
+        req = urllib.request.Request(ollama_base() + "/api/generate",
+                                     data=json.dumps(payload).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=90) as r:
+            text = json.loads(r.read()).get("response", "")
+        verdict = json.loads(text)
+        if verdict.get("valid"):
+            return True, (word, verdict.get("phonetic", ""), verdict.get("pos", ""),
+                         verdict.get("definition", ""), verdict.get("example", "")), None
+        else:
+            return False, None, verdict.get("correction")
+    except Exception:
+        return False, None, None
+
+
+def add_custom_word(word, phonetic, pos, definition, example, uid=None):
+    """Add a custom word for the user. Returns (success, error)."""
+    uid = uid or current_uid()
+    try:
+        with db() as conn:
+            conn.execute(
+                """INSERT INTO custom_words (user_id, word, phonetic, pos, definition, example, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (uid, word, phonetic, pos, definition, example, now_str()))
+        return True, None
+    except sqlite3.IntegrityError:
+        return False, "You already have this word."
+    except Exception as e:
+        return False, str(e)
+
+
 def llm_review(sentence, word):
     """Ask the local LLM to grade the sentence. Returns a verdict dict, or None if unavailable."""
     if not llm_enabled():
@@ -565,7 +660,7 @@ def llm_review(sentence, word):
     if cached is not None:
         time.sleep(4)  # keep the "AI is thinking" spinner visible for demos
         return dict(cached)
-    entry = WORDS[WORD_INDEX[word]]
+    entry = get_word_entry(word)
     prompt = (
         "You are a strict but fair English teacher checking a language learner's sentence.\n"
         f"The learner was asked to use the word \"{word}\" ({entry[2]}): {entry[3]}\n"
@@ -1463,8 +1558,17 @@ def safe_back(value):
 
 # ------------------------------------------------------------------- pages
 def render_main(index, back, banner="", error="", draft="", q="", fav_only=False, warn=""):
-    word, phon, pos, definition, example = WORDS[index]
+    words_list = list(word_index().keys())
+    word = words_list[index] if index < len(words_list) else None
+    if not word:
+        word, phon, pos, definition, example = WORDS[0]  # fallback
+    else:
+        entry = get_word_entry(word)
+        word, phon, pos, definition, example = entry if entry else (word, "", "", "", "")
     today_index = word_of_the_day_index()
+    # today_index is an index into WORDS; we need to find its position in the merged list
+    today_word = WORDS[today_index][0]
+    today_merged_index = word_index().get(today_word, 0)
 
     sql, params = "SELECT * FROM sentences WHERE user_id = ?", [current_uid()]
     if q:
@@ -1480,7 +1584,7 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
     for r in rows:
         star = "★" if r["favorite"] else "☆"
         items += f"""<li class="list-group-item sentence-row px-0 d-flex justify-content-between gap-3">
-          <div><a class="fw-semibold text-decoration-none" href="/?i={WORD_INDEX.get(r['word'], index)}">{e(r['word'])}</a>
+          <div><a class="fw-semibold text-decoration-none" href="/?i={word_index().get(r['word'], index)}">{e(r['word'])}</a>
             — {highlight(r['sentence'], r['word'])}<div class="when">{e(r['created_at'])}</div></div>
           <div class="d-flex align-items-start gap-1 flex-shrink-0">
             <form method="post" action="/fav"><input type="hidden" name="id" value="{r['id']}">
@@ -1495,9 +1599,9 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
         items = '<li class="list-group-item px-0 text-secondary">' + (
             "Nothing matches your filter." if (q or fav_only) else "No sentences yet. Write your first one!") + "</li>"
 
-    label = "Word of the day" if index == today_index else "Word"
-    prev_i, next_i = (index - 1) % len(WORDS), (index + 1) % len(WORDS)
-    today_btn = "" if index == today_index else '<a class="btn btn-sm btn-soft" href="/">★ Today\'s word</a>'
+    label = "Word of the day" if index == today_merged_index else "Word"
+    prev_i, next_i = (index - 1) % len(words_list), (index + 1) % len(words_list)
+    today_btn = "" if index == today_merged_index else f'<a class="btn btn-sm btn-soft" href="/?i={today_merged_index}">★ Today\'s word</a>'
     clear = f'<a class="btn btn-sm btn-link text-secondary" href="/?i={index}">clear</a>' if (q or fav_only) else ""
 
     body = f"""
@@ -1505,7 +1609,7 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
   {alert(warn, "info") if warn else ""}
   <div class="card hero border-0 mb-4"><div class="card-body p-4 p-lg-5"><div class="row g-4 align-items-center">
     <div class="col-md-7">
-      <div class="text-uppercase small text-secondary fw-semibold mb-2">{label} · {index + 1} of {len(WORDS)}</div>
+      <div class="text-uppercase small text-secondary fw-semibold mb-2">{label} · {index + 1} of {len(words_list)}</div>
       <h1 class="word-title mb-1">{e(word)} <button class="speak" data-speak="{e(word)}" title="Hear the word" type="button">🔊</button></h1>
       <div class="text-secondary fs-5">{e(phon)}</div>
       <div class="text-primary fst-italic mt-3">{e(pos)}</div>
@@ -1555,31 +1659,111 @@ def render_main(index, back, banner="", error="", draft="", q="", fav_only=False
     return layout(body, word, current_path=back)
 
 
-def render_words():
+def render_words_error(error):
+    """Render the words page with an error message."""
+    # Reuse render_words but inject the error into the banner
     with db() as conn:
         counts = {r["word"]: r["n"] for r in conn.execute(
             "SELECT word, COUNT(*) n FROM sentences WHERE user_id = ? GROUP BY word", (current_uid(),))}
+        custom = {r["word"]: r for r in conn.execute(
+            "SELECT word, phonetic, pos, definition, example FROM custom_words WHERE user_id = ?", (current_uid(),))}
     today_index = word_of_the_day_index()
+    today_word = WORDS[today_index][0]
+    today_merged_index = word_index().get(today_word, 0)
+    wi = word_index()
+    words_list = list(wi.keys())
     rows = ""
-    for i, (word, phon, pos, definition, _) in enumerate(WORDS):
+    for i, word in enumerate(words_list):
         n = counts.get(word, 0)
         status = (f'<span class="badge rounded-pill bg-success-subtle text-success-emphasis">✓ {n}</span>' if n
                   else '<span class="text-secondary small">–</span>')
-        star = " ★" if i == today_index else ""
-        rows += (f'<tr><td class="text-secondary">{i + 1}</td><td><a class="fw-semibold text-decoration-none" href="/?i={i}">{e(word)}</a>{star}</td>'
+        star = " ★" if i == today_merged_index else ""
+        custom_tag = '<span class="badge rounded-pill bg-info-subtle text-info-emphasis ms-1">custom</span>' if word in custom else ""
+        entry = get_word_entry(word)
+        if entry:
+            _, phon, pos, definition, _ = entry
+        else:
+            phon, pos, definition = "", "", ""
+        rows += (f'<tr><td class="text-secondary">{i + 1}</td><td><a class="fw-semibold text-decoration-none" href="/?i={i}">{e(word)}</a>{star}{custom_tag}</td>'
                  f'<td class="text-secondary">{e(phon)}</td><td class="fst-italic">{e(pos)}</td>'
                  f'<td class="d-none d-md-table-cell">{e(definition)}</td><td class="text-end">{status}</td></tr>')
-    done = sum(1 for w in WORDS if counts.get(w[0]))
-    pct = int(100 * done / len(WORDS))
-    body = f"""<div class="card"><div class="card-body">
+    total_words = len(words_list)
+    done = sum(1 for w in words_list if counts.get(w))
+    pct = int(100 * done / total_words) if total_words else 0
+    body = f"""{alert(error, "danger")}
+  <div class="card mb-3"><div class="card-body">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3">
       <h1 class="h4 mb-0">All words</h1>
       <div style="min-width:240px" class="flex-grow-1 flex-md-grow-0">
-        <div class="small text-secondary mb-1">You've practiced {done} of {len(WORDS)} words</div>{progress_bar(pct)}</div>
+        <div class="small text-secondary mb-1">You've practiced {done} of {total_words} words</div>{progress_bar(pct)}</div>
     </div>
     <div class="table-responsive"><table class="table table-hover align-middle mb-0">
       <thead><tr><th>#</th><th>Word</th><th>Phonetic</th><th>Type</th><th class="d-none d-md-table-cell">Definition</th><th class="text-end">Sentences</th></tr></thead>
       <tbody>{rows}</tbody></table></div>
+  </div></div>
+
+  <div class="card"><div class="card-body">
+    <h2 class="h5 mb-3">Add a custom word</h2>
+    <p class="small text-secondary">Type a word you want to learn. The AI will validate it and generate its phonetic, part of speech, definition, and example.</p>
+    <form method="post" action="/words/add">
+      <div class="row g-2 align-items-center">
+        <div class="col-auto"><input class="form-control" type="text" name="word" placeholder="Enter a word…" required></div>
+        <div class="col-auto"><button class="btn btn-primary" type="submit">Add word</button></div>
+      </div>
+    </form>
+  </div></div>"""
+    return layout(body, "All words", current_path="/words")
+
+
+def render_words():
+    with db() as conn:
+        counts = {r["word"]: r["n"] for r in conn.execute(
+            "SELECT word, COUNT(*) n FROM sentences WHERE user_id = ? GROUP BY word", (current_uid(),))}
+        custom = {r["word"]: r for r in conn.execute(
+            "SELECT word, phonetic, pos, definition, example FROM custom_words WHERE user_id = ?", (current_uid(),))}
+    today_index = word_of_the_day_index()
+    today_word = WORDS[today_index][0]
+    today_merged_index = word_index().get(today_word, 0)
+    wi = word_index()
+    words_list = list(wi.keys())
+    rows = ""
+    for i, word in enumerate(words_list):
+        n = counts.get(word, 0)
+        status = (f'<span class="badge rounded-pill bg-success-subtle text-success-emphasis">✓ {n}</span>' if n
+                  else '<span class="text-secondary small">–</span>')
+        star = " ★" if i == today_merged_index else ""
+        custom_tag = '<span class="badge rounded-pill bg-info-subtle text-info-emphasis ms-1">custom</span>' if word in custom else ""
+        entry = get_word_entry(word)
+        if entry:
+            _, phon, pos, definition, _ = entry
+        else:
+            phon, pos, definition = "", "", ""
+        rows += (f'<tr><td class="text-secondary">{i + 1}</td><td><a class="fw-semibold text-decoration-none" href="/?i={i}">{e(word)}</a>{star}{custom_tag}</td>'
+                 f'<td class="text-secondary">{e(phon)}</td><td class="fst-italic">{e(pos)}</td>'
+                 f'<td class="d-none d-md-table-cell">{e(definition)}</td><td class="text-end">{status}</td></tr>')
+    total_words = len(words_list)
+    done = sum(1 for w in words_list if counts.get(w))
+    pct = int(100 * done / total_words) if total_words else 0
+    body = f"""<div class="card mb-3"><div class="card-body">
+    <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3">
+      <h1 class="h4 mb-0">All words</h1>
+      <div style="min-width:240px" class="flex-grow-1 flex-md-grow-0">
+        <div class="small text-secondary mb-1">You've practiced {done} of {total_words} words</div>{progress_bar(pct)}</div>
+    </div>
+    <div class="table-responsive"><table class="table table-hover align-middle mb-0">
+      <thead><tr><th>#</th><th>Word</th><th>Phonetic</th><th>Type</th><th class="d-none d-md-table-cell">Definition</th><th class="text-end">Sentences</th></tr></thead>
+      <tbody>{rows}</tbody></table></div>
+  </div></div>
+
+  <div class="card"><div class="card-body">
+    <h2 class="h5 mb-3">Add a custom word</h2>
+    <p class="small text-secondary">Type a word you want to learn. The AI will validate it and generate its phonetic, part of speech, definition, and example.</p>
+    <form method="post" action="/words/add">
+      <div class="row g-2 align-items-center">
+        <div class="col-auto"><input class="form-control" type="text" name="word" placeholder="Enter a word…" required></div>
+        <div class="col-auto"><button class="btn btn-primary" type="submit">Add word</button></div>
+      </div>
+    </form>
   </div></div>"""
     return layout(body, "All words", current_path="/words")
 
@@ -1588,7 +1772,10 @@ def render_quiz(result=None):
     """result=None -> new question. Otherwise a dict describing the answered question."""
     if result:
         idx = result["idx"]
-        word, _, _, definition, example = WORDS[idx]
+        words_list = list(word_index().keys())
+        word = words_list[idx]
+        entry = get_word_entry(word)
+        word, _, _, definition, example = entry if entry else (word, "", "", "", "")
         if result["correct"]:
             r = result["reward"]
             banner = celebrate(f"Correct! It was “{word}”.", r["xp"], r["lvl"], r["badges"])
@@ -1605,14 +1792,17 @@ def render_quiz(result=None):
   </div></div>"""
         return layout(body, "Quiz", current_path="/quiz")
 
-    idx = random.randrange(len(WORDS))
-    options = [idx] + random.sample([i for i in range(len(WORDS)) if i != idx], 3)
+    words_list = list(word_index().keys())
+    idx = random.randrange(len(words_list))
+    options = [idx] + random.sample([i for i in range(len(words_list)) if i != idx], 3)
     random.shuffle(options)
-    word, _, pos, definition, example = WORDS[idx]
+    word = words_list[idx]
+    entry = get_word_entry(word)
+    word, _, pos, definition, example = entry if entry else (word, "", "", "", "")
     blanked = re.sub(word_pattern(word), "_____", e(example), flags=re.IGNORECASE)
     radios = "".join(
         f'<label class="list-group-item opt"><input class="form-check-input me-2" type="radio" name="choice" '
-        f'value="{e(WORDS[o][0])}" required> {e(WORDS[o][0])}</label>' for o in options)
+        f'value="{e(words_list[o])}" required> {e(words_list[o])}</label>' for o in options)
     hint_kind = DIFFICULTIES[get_difficulty()][0]
     hint = {"full": f'Hint: ({e(pos)}) {e(definition)}',
             "pos": f'Hint: ({e(pos)})',
@@ -1646,8 +1836,8 @@ def render_review():
 
     cards = ""
     for r in queue:
-        i = WORD_INDEX.get(r["word"])
-        word, phon, pos, definition, example = WORDS[i] if i is not None else (r["word"], "", "", "", "")
+        entry = get_word_entry(r["word"])
+        word, phon, pos, definition, example = entry if entry else (r["word"], "", "", "", "")
         due_label = "due today" if r["due"] == today_date().isoformat() else f"due {r['due']}"
         cards += f"""<div class="card review-card mb-3"><div class="card-body">
       <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
@@ -1997,9 +2187,10 @@ WORD_INDEX = {w[0]: i for i, w in enumerate(WORDS)}
 def parse_index(value):
     try:
         i = int(value)
-        return i if 0 <= i < len(WORDS) else word_of_the_day_index()
+        wi = word_index()
+        return i if 0 <= i < len(wi) else 0
     except (TypeError, ValueError):
-        return word_of_the_day_index()
+        return 0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2054,6 +2245,7 @@ class Handler(BaseHTTPRequestHandler):
             self.redirect("/login")
             return False
         CURRENT_UID.set(uid)
+        CURRENT_WORD_INDEX.set(build_word_index(uid))
         return True
 
     def require_admin(self):
@@ -2066,6 +2258,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def login_redirect(self, uid):
         token = create_session(uid)
+        CURRENT_UID.set(uid)
+        CURRENT_WORD_INDEX.set(build_word_index(uid))
         self.send_response(303)
         self.send_header("Location", "/")
         self.send_header("Set-Cookie",
@@ -2174,7 +2368,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/submit":
             index = parse_index(form.get("i"))
-            word = WORDS[index][0]
+            words_list = list(word_index().keys())
+            word = words_list[index] if index < len(words_list) else None
+            if not word:
+                self.redirect("/")
+                return
             sentence = " ".join(form.get("sentence", "").split())  # tidy whitespace
             ok, error, warnings = check_sentence(sentence, word)
             if ok:
@@ -2225,13 +2423,15 @@ class Handler(BaseHTTPRequestHandler):
 
         elif path == "/flag":
             index = parse_index(form.get("i"))
-            flag_for_review(WORDS[index][0])
+            word = list(word_index().keys())[index] if index < len(word_index()) else None
+            if word:
+                flag_for_review(word)
             self.redirect(safe_back(form.get("back")) or f"/?i={index}")
 
         elif path == "/review":
             word = form.get("word", "")
             result = form.get("result", "")
-            if word in WORD_INDEX and result in ("know", "again"):
+            if word in word_index() and result in ("know", "again"):
                 record_review_result(word, result == "know")
             self.redirect("/review")
 
@@ -2293,13 +2493,36 @@ class Handler(BaseHTTPRequestHandler):
                 set_setting("difficulty", d)
             self.redirect(safe_back(form.get("back")))
 
+        elif path == "/words/add":
+            word = form.get("word", "").strip().lower()
+            if not word or not re.match(r"^[a-z'-]+$", word):
+                self.send_body(render_words_error("Enter a valid English word (letters only)."))
+                return
+            if word in word_index():
+                self.send_body(render_words_error("You already have this word."))
+                return
+            valid, entry, correction = llm_validate_word(word)
+            if valid and entry:
+                success, err = add_custom_word(*entry)
+                if success:
+                    CURRENT_WORD_INDEX.set(build_word_index())
+                    self.redirect("/words")
+                else:
+                    self.send_body(render_words_error(err or "Failed to add word."))
+            elif correction:
+                self.send_body(render_words_error(f"\"{word}\" doesn't look like a valid word. Did you mean \"{correction}\"?"))
+            else:
+                self.send_body(render_words_error("AI couldn't validate this word. Make sure Ollama is running on your account page."))
+
         elif path == "/quiz":
             idx = parse_index(form.get("i"))
             choice = form.get("choice", "")
-            if choice not in WORD_INDEX:
+            wi = word_index()
+            if choice not in wi:
                 return self.redirect("/quiz")
-            correct = choice == WORDS[idx][0]
-            quiz_word = WORDS[idx][0]
+            words_list = list(wi.keys())
+            correct = choice == words_list[idx]
+            quiz_word = words_list[idx]
             xp_before = total_xp()
             with db() as conn:
                 conn.execute("INSERT INTO quiz_results (user_id, word, correct, created_at) VALUES (?, ?, ?, ?)",
