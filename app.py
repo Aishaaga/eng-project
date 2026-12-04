@@ -295,7 +295,7 @@ MIN_PASSWORD_LEN = 4
 # set per-request by the handler once the session cookie is verified
 CURRENT_UID = contextvars.ContextVar("current_uid", default=None)
 # merged word index (hardcoded WORDS + user's custom_words)
-CURRENT_WORD_INDEX = contextvars.ContextVar("current_word_index", default=WORD_INDEX)
+CURRENT_WORD_INDEX = contextvars.ContextVar("current_word_index", default=None)
 
 
 def init_db():
@@ -1692,6 +1692,29 @@ def render_words_error(error):
     pct = int(100 * done / total_words) if total_words else 0
     body = f"""{alert(error, "danger")}
   <div class="card mb-3"><div class="card-body">
+    <h2 class="h5 mb-3">Add a custom word</h2>
+    <p class="small text-secondary">Type a word you want to learn. The AI will validate it and generate its phonetic, part of speech, definition, and example.</p>
+    <form method="post" action="/words/add" id="word-add-form">
+      <div class="row g-2 align-items-center">
+        <div class="col-auto"><input class="form-control" type="text" name="word" placeholder="Enter a word…" required></div>
+        <div class="col-auto"><button class="btn btn-primary" type="submit" id="word-add-btn">Add word</button></div>
+      </div>
+    </form>
+    <script>
+      (function() {{
+        const form = document.getElementById('word-add-form');
+        const btn = document.getElementById('word-add-btn');
+        if (form && btn) {{
+          form.addEventListener('submit', function() {{
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status"></span> Checking…';
+          }});
+        }}
+      }})();
+    </script>
+  </div></div>
+
+  <div class="card"><div class="card-body">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3">
       <h1 class="h4 mb-0">All words</h1>
       <div style="min-width:240px" class="flex-grow-1 flex-md-grow-0">
@@ -1700,17 +1723,6 @@ def render_words_error(error):
     <div class="table-responsive"><table class="table table-hover align-middle mb-0">
       <thead><tr><th>#</th><th>Word</th><th>Phonetic</th><th>Type</th><th class="d-none d-md-table-cell">Definition</th><th class="text-end">Sentences</th></tr></thead>
       <tbody>{rows}</tbody></table></div>
-  </div></div>
-
-  <div class="card"><div class="card-body">
-    <h2 class="h5 mb-3">Add a custom word</h2>
-    <p class="small text-secondary">Type a word you want to learn. The AI will validate it and generate its phonetic, part of speech, definition, and example.</p>
-    <form method="post" action="/words/add">
-      <div class="row g-2 align-items-center">
-        <div class="col-auto"><input class="form-control" type="text" name="word" placeholder="Enter a word…" required></div>
-        <div class="col-auto"><button class="btn btn-primary" type="submit">Add word</button></div>
-      </div>
-    </form>
   </div></div>"""
     return layout(body, "All words", current_path="/words")
 
@@ -1745,6 +1757,29 @@ def render_words():
     done = sum(1 for w in words_list if counts.get(w))
     pct = int(100 * done / total_words) if total_words else 0
     body = f"""<div class="card mb-3"><div class="card-body">
+    <h2 class="h5 mb-3">Add a custom word</h2>
+    <p class="small text-secondary">Type a word you want to learn. The AI will validate it and generate its phonetic, part of speech, definition, and example.</p>
+    <form method="post" action="/words/add" id="word-add-form">
+      <div class="row g-2 align-items-center">
+        <div class="col-auto"><input class="form-control" type="text" name="word" placeholder="Enter a word…" required></div>
+        <div class="col-auto"><button class="btn btn-primary" type="submit" id="word-add-btn">Add word</button></div>
+      </div>
+    </form>
+    <script>
+      (function() {{
+        const form = document.getElementById('word-add-form');
+        const btn = document.getElementById('word-add-btn');
+        if (form && btn) {{
+          form.addEventListener('submit', function() {{
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status"></span> Checking…';
+          }});
+        }}
+      }})();
+    </script>
+  </div></div>
+
+  <div class="card"><div class="card-body">
     <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-3">
       <h1 class="h4 mb-0">All words</h1>
       <div style="min-width:240px" class="flex-grow-1 flex-md-grow-0">
@@ -1753,17 +1788,6 @@ def render_words():
     <div class="table-responsive"><table class="table table-hover align-middle mb-0">
       <thead><tr><th>#</th><th>Word</th><th>Phonetic</th><th>Type</th><th class="d-none d-md-table-cell">Definition</th><th class="text-end">Sentences</th></tr></thead>
       <tbody>{rows}</tbody></table></div>
-  </div></div>
-
-  <div class="card"><div class="card-body">
-    <h2 class="h5 mb-3">Add a custom word</h2>
-    <p class="small text-secondary">Type a word you want to learn. The AI will validate it and generate its phonetic, part of speech, definition, and example.</p>
-    <form method="post" action="/words/add">
-      <div class="row g-2 align-items-center">
-        <div class="col-auto"><input class="form-control" type="text" name="word" placeholder="Enter a word…" required></div>
-        <div class="col-auto"><button class="btn btn-primary" type="submit">Add word</button></div>
-      </div>
-    </form>
   </div></div>"""
     return layout(body, "All words", current_path="/words")
 
