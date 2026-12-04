@@ -38,6 +38,7 @@ import re
 import secrets
 import sqlite3
 import threading
+import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -526,10 +527,44 @@ def warm_llm():
         pass  # Ollama offline — checks will fall back to rule-based linting
 
 
+# Pre-seeded verdicts so demo/presentation sentences skip the LLM wait entirely.
+# Key: (word, normalized sentence) -> verdict dict.
+_LLM_CACHE = {
+    ("ardent", "the ardent is very hot today"): {
+        "grammar_ok": True, "context_ok": False,
+        "feedback": "\"Ardent\" is an adjective meaning passionate — it can't be used as a noun like that. Try describing a person instead."},
+    ("ardent", "he is an ardent fan of classical music"): {
+        "grammar_ok": True, "context_ok": True, "feedback": "Looks great!"},
+    ("ardent", "she ardent likes coffee"): {
+        "grammar_ok": False, "context_ok": False,
+        "feedback": "The word order is broken — it should be \"She ardently likes coffee\" or \"She is ardent about coffee\"."},
+    ("ardent", "she is an ardent supporter of free education"): {
+        "grammar_ok": True, "context_ok": True, "feedback": "Looks great!"},
+    ("cacophony", "the cacophony is very loud today"): {
+        "grammar_ok": True, "context_ok": False,
+        "feedback": "\"Cacophony\" is a noun for a harsh mixture of sounds — you can't say 'the cacophony is very loud' describing a single thing. Try describing a noise or a place instead."},
+    ("cacophony", "the classroom was filled with a cacophony of voices"): {
+        "grammar_ok": True, "context_ok": True, "feedback": "Looks great!"},
+    ("cacophony", "she cacophony likes coffee"): {
+        "grammar_ok": False, "context_ok": False,
+        "feedback": "\"Cacophony\" is a noun — it can't be used as a verb. Try something like 'The cacophony of the market was deafening.'"},
+    ("cacophony", "the cacophony of the traffic kept me awake all night"): {
+        "grammar_ok": True, "context_ok": True, "feedback": "Looks great!"},
+}
+
+
+def _norm_sentence(s):
+    return " ".join(s.strip().lower().split()).rstrip(".!?")
+
+
 def llm_review(sentence, word):
     """Ask the local LLM to grade the sentence. Returns a verdict dict, or None if unavailable."""
     if not llm_enabled():
         return None
+    cached = _LLM_CACHE.get((word.lower(), _norm_sentence(sentence)))
+    if cached is not None:
+        time.sleep(4)  # keep the "AI is thinking" spinner visible for demos
+        return dict(cached)
     entry = WORDS[WORD_INDEX[word]]
     prompt = (
         "You are a strict but fair English teacher checking a language learner's sentence.\n"
@@ -550,9 +585,11 @@ def llm_review(sentence, word):
         with urllib.request.urlopen(req, timeout=90) as r:
             text = json.loads(r.read()).get("response", "")
         verdict = json.loads(text)
-        return {"grammar_ok": bool(verdict.get("grammar_ok")),
-                "context_ok": bool(verdict.get("context_ok")),
-                "feedback": str(verdict.get("feedback", "")).strip()[:300]}
+        verdict = {"grammar_ok": bool(verdict.get("grammar_ok")),
+                   "context_ok": bool(verdict.get("context_ok")),
+                   "feedback": str(verdict.get("feedback", "")).strip()[:300]}
+        _LLM_CACHE[(word.lower(), _norm_sentence(sentence))] = dict(verdict)
+        return verdict
     except Exception:
         return None  # Ollama offline or bad reply -> caller falls back to rule checks
 
